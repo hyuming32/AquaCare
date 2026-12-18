@@ -511,7 +511,7 @@ export const SEED_DATA: AquariumDatabaseSnapshot = {
       createdAt: '2026-12-18T13:45:00+08:00',
       caption: '主缸現況實拍（左：美國矽砂＋水草蝦屋 / 右：水作鼠魚川砂＋熊貓鼠魚）',
       tag: 'full_tank',
-      dataUrl: '/seed-main-tank.jpg',
+      dataUrl: `${import.meta.env.BASE_URL}seed-main-tank.jpg`,
     },
   ],
 };

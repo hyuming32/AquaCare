@@ -88,6 +88,14 @@ export async function loadSnapshot(): Promise<AquariumDatabaseSnapshot> {
     };
   });
 
+  saved.photos = (saved.photos || []).map((ph) => {
+    if (ph.dataUrl === '/seed-main-tank.jpg') {
+      migrated = true;
+      return { ...ph, dataUrl: `${import.meta.env.BASE_URL}seed-main-tank.jpg` };
+    }
+    return ph;
+  });
+
   if (migrated) {
     await db.put(STORE_NAME, saved, SNAPSHOT_KEY);
   }
