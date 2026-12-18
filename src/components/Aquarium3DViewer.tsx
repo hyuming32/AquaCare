@@ -1,10 +1,24 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import {
+  Copy,
+  Eye,
+  Move,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import type {
   EquipmentItem,
+  EquipmentPlacement,
   LivestockItem,
   PlantItem,
+  PlantVisualStyle,
+  PlantZone,
   SubstrateType,
   TankProject,
 } from '../types/aquarium';
@@ -17,10 +31,15 @@ interface Aquarium3DViewerProps {
   livestock: LivestockItem[];
   previewWaterDropCm?: number;
   compact?: boolean;
+  onUpdatePlantLayout?: (id: string, patch: Partial<PlantItem>) => void;
+  onUpdateEquipmentPlacement?: (id: string, placement: EquipmentPlacement) => void;
+  onQuickAddPlant?: (item: PlantItem) => void;
+  onDeletePlant?: (id: string) => void;
 }
 
 interface AnimatedSwimmer {
   group: THREE.Group;
+  tail?: THREE.Object3D;
   kind: 'fish' | 'bottom' | 'shrimp' | 'snail';
   speed: number;
   phase: number;
@@ -28,7 +47,33 @@ interface AnimatedSwimmer {
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   dirX: number;
   dirZ: number;
+  currentYaw: number;
 }
+
+interface InteractiveHandle {
+  kind: 'plant' | 'equipment';
+  id: string;
+  label: string;
+  group: THREE.Group;
+  dragMode: 'xz' | 'xy'; // 一般物件沿底面 XZ 拖曳，加溫棒沿缸背 XY 上下左右拖曳
+  baseY: number;
+}
+
+const QUICK_PALETTE: Array<{
+  style: PlantVisualStyle;
+  zone: PlantZone;
+  label: string;
+  defaultName: string;
+}> = [
+  { style: 'driftwood', zone: 'midground', label: '自然流木', defaultName: '自然流木' },
+  { style: 'rock', zone: 'midground', label: '青龍石', defaultName: '造景青龍石' },
+  { style: 'cave', zone: 'foreground', label: '三孔蝦屋', defaultName: '三孔躲避蝦屋' },
+  { style: 'floating', zone: 'floating', label: '金魚藻', defaultName: '金魚藻' },
+  { style: 'stem', zone: 'background', label: '水羅蘭', defaultName: '水羅蘭' },
+  { style: 'rosette', zone: 'midground', label: '小榕', defaultName: '沉木小榕' },
+  { style: 'moss', zone: 'foreground', label: '莫絲叢', defaultName: '莫絲球' },
+  { style: 'carpet', zone: 'foreground', label: '矮草皮', defaultName: '迷你矮珍珠' },
+];
 
 function createSubstrateTexture(type: SubstrateType): THREE.CanvasTexture {
   const meta = SUBSTRATE_META[type];
@@ -40,22 +85,22 @@ function createSubstrateTexture(type: SubstrateType): THREE.CanvasTexture {
   ctx.fillStyle = meta.color;
   ctx.fillRect(0, 0, 256, 256);
 
-  const count = type === 'cory_river_sand' || type === 'white_sand' ? 2400 : 1200;
+  const count = type === 'cory_river_sand' || type === 'white_sand' ? 2800 : 1400;
   for (let i = 0; i < count; i++) {
     const x = Math.random() * 256;
     const y = Math.random() * 256;
-    const r = (0.6 + Math.random() * 1.8) * Math.max(0.5, meta.grainScale);
+    const r = (0.55 + Math.random() * 1.7) * Math.max(0.5, meta.grainScale);
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
 
     if (type === 'american_silica') {
-      const palette = ['#d6cab5', '#8c7a65', '#4f463d', '#c79f6b', '#ebe4d8'];
+      const palette = ['#d8ccb7', '#8e7c67', '#4f463d', '#c79f6b', '#ece5da'];
       ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
     } else if (type === 'cory_river_sand') {
-      const palette = ['#efe5cf', '#dfd0b0', '#cbb68e', '#f7f1e3'];
+      const palette = ['#f1e7d2', '#e0d1b1', '#ccb78f', '#f8f2e4'];
       ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
     } else if (type === 'aqua_soil') {
-      const palette = ['#262320', '#38332e', '#1c1917'];
+      const palette = ['#262320', '#38332e', '#1a1816'];
       ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
     } else {
       ctx.fillStyle = Math.random() > 0.5 ? meta.secondaryColor : meta.color;
@@ -66,140 +111,303 @@ function createSubstrateTexture(type: SubstrateType): THREE.CanvasTexture {
   const texture = new THREE.CanvasTexture(canvas);
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
-  texture.repeat.set(2, 2);
+  texture.repeat.set(0.35, 0.35);
   return texture;
 }
 
-function buildPlantMesh(plant: PlantItem, innerH: number): THREE.Group {
+function createWoodTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#4c3422';
+  ctx.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 90; i++) {
+    ctx.strokeStyle = i % 2 === 0 ? '#362315' : '#61442e';
+    ctx.lineWidth = 1 + Math.random() * 2;
+    ctx.beginPath();
+    const y = Math.random() * 128;
+    ctx.moveTo(0, y);
+    ctx.bezierCurveTo(40, y + (Math.random() - 0.5) * 14, 90, y + (Math.random() - 0.5) * 14, 128, y);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+function createCausticsTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 256);
+
+  for (let i = 0; i < 36; i++) {
+    const x = Math.random() * 256;
+    const y = Math.random() * 256;
+    const rx = 18 + Math.random() * 34;
+    const ry = 10 + Math.random() * 24;
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.28)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, Math.random() * Math.PI, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 1.4);
+  return tex;
+}
+
+function buildOrganicPlantMesh(
+  plant: PlantItem,
+  innerH: number,
+  woodTex: THREE.CanvasTexture
+): { group: THREE.Group; swayable: boolean } {
   const g = new THREE.Group();
 
   if (plant.style === 'floating') {
-    // 金魚藻懸垂叢
-    const stemMat = new THREE.MeshStandardMaterial({ color: '#4d9a38', roughness: 0.75 });
-    const leafMat = new THREE.MeshStandardMaterial({ color: '#6fc248', roughness: 0.7 });
-    for (let i = 0; i < 6; i++) {
-      const branch = new THREE.Group();
-      const len = innerH * (0.42 + (i % 3) * 0.14);
-      const curveSegs = 8;
-      for (let s = 0; s < curveSegs; s++) {
-        const t = s / curveSegs;
-        const seg = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.04, len / curveSegs, 6), stemMat);
-        seg.position.set(t * 0.65 - 0.3, -t * len * 0.75, (i - 2.5) * 0.14);
-        seg.rotation.z = 0.55 - t * 0.3;
-        branch.add(seg);
+    // 金魚藻：優雅彎曲枝條＋密集針葉輪生
+    const stemMat = new THREE.MeshStandardMaterial({ color: '#3f8f2f', roughness: 0.7 });
+    const leafMat = new THREE.MeshStandardMaterial({ color: '#6fd14b', roughness: 0.65 });
+    for (let b = 0; b < 5; b++) {
+      const zOff = (b - 2) * 0.13;
+      const spreadX = (b - 2) * 0.12;
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-0.32 + spreadX * 0.4, 0, zOff),
+        new THREE.Vector3(-0.08 + spreadX * 0.6, -innerH * 0.22, zOff * 1.1),
+        new THREE.Vector3(0.24 + spreadX * 0.5, -innerH * 0.36 - (b % 2) * 0.14, zOff * 0.7),
+        new THREE.Vector3(0.54 + spreadX * 0.3, -innerH * 0.14, zOff * 0.5),
+      ]);
+      const tube = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.018, 5, false), stemMat);
+      g.add(tube);
 
-        // 針葉輪生
-        const whorl = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.14, 7), leafMat);
-        whorl.position.copy(seg.position);
-        whorl.rotation.z = Math.PI + (0.55 - t * 0.3);
-        branch.add(whorl);
+      const pts = curve.getPoints(14);
+      for (let i = 1; i < pts.length; i++) {
+        const whorl = new THREE.Mesh(new THREE.ConeGeometry(0.095, 0.13, 7), leafMat);
+        whorl.position.copy(pts[i]);
+        whorl.rotation.z = Math.PI * 0.75;
+        whorl.rotation.y = i * 0.9;
+        g.add(whorl);
       }
-      g.add(branch);
     }
-    return g;
+    return { group: g, swayable: true };
   }
 
   if (plant.style === 'stem') {
-    // 水羅蘭／有莖水草
-    const mat = new THREE.MeshStandardMaterial({ color: '#5cb844', roughness: 0.65 });
-    const stems = Math.max(4, Math.min(9, plant.count * 3));
+    // 水羅蘭／有莖水草：自然弧形多株羽狀葉
+    const stemMat = new THREE.MeshStandardMaterial({ color: '#469e35', roughness: 0.65 });
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: '#67cc48',
+      roughness: 0.55,
+      side: THREE.DoubleSide,
+    });
+    const stems = 6;
     for (let i = 0; i < stems; i++) {
-      const h = innerH * (0.32 + (i % 3) * 0.1);
       const angle = (i / stems) * Math.PI * 2;
-      const radius = 0.18 * (i % 2 === 0 ? 1 : 0.5);
-      const sx = Math.cos(angle) * radius;
-      const sz = Math.sin(angle) * radius;
+      const r = 0.08 + (i % 2) * 0.12;
+      const sx = Math.cos(angle) * r;
+      const sz = Math.sin(angle) * r;
+      const h = innerH * (0.34 + (i % 3) * 0.09);
 
-      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.025, h, 5), mat);
-      stem.position.set(sx, h / 2, sz);
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(sx, 0, sz),
+        new THREE.Vector3(sx * 1.25, h * 0.55, sz * 1.25),
+        new THREE.Vector3(sx * 1.45, h, sz * 1.45),
+      ]);
+      const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.015, 5, false), stemMat);
       g.add(stem);
 
-      for (let lv = 1; lv <= 4; lv++) {
-        const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.11, 6, 5), mat);
-        leaf.scale.set(1.5, 0.35, 0.8);
-        leaf.position.set(sx + Math.cos(lv * 1.8) * 0.09, (h * lv) / 4.5, sz + Math.sin(lv * 1.8) * 0.09);
-        leaf.rotation.y = lv * 1.4;
-        g.add(leaf);
+      const pts = curve.getPoints(5);
+      for (let lv = 1; lv < pts.length; lv++) {
+        for (let side = 0; side < 2; side++) {
+          const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.095, 6, 5), leafMat);
+          leaf.scale.set(1.65, 0.22, 0.78);
+          const yaw = angle + lv * 1.3 + side * Math.PI;
+          leaf.position.set(
+            pts[lv].x + Math.cos(yaw) * 0.08,
+            pts[lv].y,
+            pts[lv].z + Math.sin(yaw) * 0.08
+          );
+          leaf.rotation.y = -yaw;
+          leaf.rotation.z = 0.25;
+          g.add(leaf);
+        }
       }
     }
-    return g;
-  }
-
-  if (plant.style === 'moss') {
-    // 莫絲球／莫絲叢
-    const mat = new THREE.MeshStandardMaterial({ color: '#2f6e28', roughness: 0.95 });
-    for (let i = 0; i < 4; i++) {
-      const r = 0.16 + (i === 0 ? 0.08 : 0);
-      const ball = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 1), mat);
-      ball.scale.set(1.15, 0.85, 1.05);
-      ball.position.set((i - 1.5) * 0.12, r * 0.72, (i % 2 === 0 ? 1 : -1) * 0.08);
-      g.add(ball);
-    }
-    return g;
+    return { group: g, swayable: true };
   }
 
   if (plant.style === 'rosette') {
-    // 叢生葉片（如小榕、鐵皇冠）
-    const mat = new THREE.MeshStandardMaterial({ color: '#2b7a3d', roughness: 0.6 });
-    for (let i = 0; i < 7; i++) {
-      const a = (i / 7) * Math.PI * 2;
-      const blade = new THREE.Mesh(new THREE.SphereGeometry(0.14, 6, 5), mat);
-      blade.scale.set(0.5, 1.8, 0.18);
-      blade.position.set(Math.cos(a) * 0.12, 0.22, Math.sin(a) * 0.12);
-      blade.rotation.z = -Math.cos(a) * 0.45;
-      blade.rotation.x = Math.sin(a) * 0.45;
+    // 小榕／闊葉叢生：深綠有光澤的寬大葉片
+    const leafMat = new THREE.MeshStandardMaterial({
+      color: '#1f6e33',
+      roughness: 0.35,
+      metalness: 0.05,
+    });
+    const petioleMat = new THREE.MeshStandardMaterial({ color: '#1b4d27', roughness: 0.7 });
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2 + (i % 2) * 0.2;
+      const tilt = 0.35 + (i % 3) * 0.22;
+      const stemLen = 0.24 + (i % 3) * 0.08;
+
+      const petiole = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.015, stemLen, 5), petioleMat);
+      petiole.position.set(Math.cos(a) * 0.08, stemLen * 0.45, Math.sin(a) * 0.08);
+      petiole.rotation.z = -Math.cos(a) * tilt;
+      petiole.rotation.x = Math.sin(a) * tilt;
+      g.add(petiole);
+
+      const blade = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 6), leafMat);
+      blade.scale.set(1.3, 0.14, 0.85);
+      blade.position.set(Math.cos(a) * (0.16 + tilt * 0.14), stemLen * 0.88, Math.sin(a) * (0.16 + tilt * 0.14));
+      blade.rotation.y = -a;
+      blade.rotation.z = -0.35;
       g.add(blade);
     }
-    return g;
+    return { group: g, swayable: true };
+  }
+
+  if (plant.style === 'moss') {
+    // 莫絲球／莫絲叢：多層次深淺翠綠絨團
+    const matDark = new THREE.MeshStandardMaterial({ color: '#245c20', roughness: 0.96 });
+    const matLight = new THREE.MeshStandardMaterial({ color: '#3b8732', roughness: 0.92 });
+    const blobs = [
+      [0, 0.16, 0, 0.22, matDark],
+      [-0.16, 0.12, 0.09, 0.16, matLight],
+      [0.17, 0.11, -0.06, 0.15, matLight],
+      [0.05, 0.14, 0.15, 0.14, matDark],
+      [-0.08, 0.22, -0.05, 0.13, matLight],
+    ] as const;
+    for (const [bx, by, bz, br, bmat] of blobs) {
+      const m = new THREE.Mesh(new THREE.IcosahedronGeometry(br, 1), bmat);
+      m.scale.set(1.15, 0.82, 1.05);
+      m.position.set(bx, by, bz);
+      g.add(m);
+    }
+    return { group: g, swayable: false };
   }
 
   if (plant.style === 'carpet') {
-    const mat = new THREE.MeshStandardMaterial({ color: '#4ade80', roughness: 0.9 });
-    const patch = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.36, 0.06, 12), mat);
-    patch.position.y = 0.03;
-    g.add(patch);
-    return g;
+    const mat = new THREE.MeshStandardMaterial({ color: '#4ade80', roughness: 0.88 });
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * Math.PI * 2;
+      const r = i === 0 ? 0 : 0.18;
+      const tuft = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 6), mat);
+      tuft.scale.set(1.25, 0.25, 1.25);
+      tuft.position.set(Math.cos(a) * r, 0.03, Math.sin(a) * r);
+      g.add(tuft);
+    }
+    return { group: g, swayable: false };
   }
 
   if (plant.style === 'driftwood') {
-    // 橫置沉木
-    const mat = new THREE.MeshStandardMaterial({ color: '#4a3525', roughness: 0.9 });
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.16, 1.15, 8), mat);
-    trunk.rotation.z = Math.PI / 2 - 0.12;
-    trunk.position.set(0, 0.14, 0);
-    g.add(trunk);
+    // 有機曲線自然流木（主枝幹＋雙分枝＋樹皮紋理）
+    const woodMat = new THREE.MeshStandardMaterial({
+      map: woodTex,
+      color: '#6b4c35',
+      roughness: 0.9,
+    });
 
-    const branch = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.09, 0.48, 6), mat);
-    branch.rotation.z = Math.PI / 3;
-    branch.position.set(0.28, 0.28, 0.05);
-    g.add(branch);
-    return g;
+    const mainCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.62, 0.1, 0.08),
+      new THREE.Vector3(-0.22, 0.16, -0.04),
+      new THREE.Vector3(0.24, 0.22, 0.05),
+      new THREE.Vector3(0.62, 0.14, -0.06),
+    ]);
+    const mainTrunk = new THREE.Mesh(new THREE.TubeGeometry(mainCurve, 20, 0.11, 9, false), woodMat);
+    g.add(mainTrunk);
+
+    const branch1 = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.08, 0.18, -0.02),
+      new THREE.Vector3(0.12, 0.36, -0.08),
+      new THREE.Vector3(0.32, 0.52, -0.12),
+    ]);
+    g.add(new THREE.Mesh(new THREE.TubeGeometry(branch1, 12, 0.055, 7, false), woodMat));
+
+    const branch2 = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.18, 0.2, 0.04),
+      new THREE.Vector3(0.36, 0.34, 0.16),
+      new THREE.Vector3(0.5, 0.42, 0.2),
+    ]);
+    g.add(new THREE.Mesh(new THREE.TubeGeometry(branch2, 10, 0.042, 7, false), woodMat));
+
+    return { group: g, swayable: false };
   }
 
-  // 三孔躲避蝦屋
-  const tubeMat = new THREE.MeshStandardMaterial({ color: '#5b6470', roughness: 0.8 });
+  if (plant.style === 'rock') {
+    // 造景青龍石：確定性多頻雜訊稜角岩塊
+    const rockGeo = new THREE.IcosahedronGeometry(0.34, 2);
+    const pos = rockGeo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const vx = pos.getX(i);
+      const vy = pos.getY(i);
+      const vz = pos.getZ(i);
+      const n =
+        1 +
+        0.18 * Math.sin(vx * 7 + vy * 5) +
+        0.12 * Math.cos(vz * 8 - vx * 4) +
+        (vy < 0 ? -0.22 : 0.12);
+      pos.setXYZ(i, vx * n * 1.25, Math.max(-0.02, vy * n * 0.92), vz * n * 0.95);
+    }
+    rockGeo.computeVertexNormals();
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: '#64748b',
+      roughness: 0.88,
+      flatShading: true,
+    });
+    const mainRock = new THREE.Mesh(rockGeo, rockMat);
+    mainRock.position.set(0, 0.22, 0);
+    g.add(mainRock);
+
+    const subRock = new THREE.Mesh(rockGeo.clone(), rockMat);
+    subRock.scale.set(0.55, 0.5, 0.6);
+    subRock.rotation.y = 1.4;
+    subRock.position.set(0.28, 0.1, 0.14);
+    g.add(subRock);
+    return { group: g, swayable: false };
+  }
+
+  // 三孔躲避蝦屋：真實中空厚壁灰陶管
+  const ringShape = new THREE.Shape();
+  ringShape.absarc(0, 0, 0.105, 0, Math.PI * 2, false);
+  const holePath = new THREE.Path();
+  holePath.absarc(0, 0, 0.075, 0, Math.PI * 2, true);
+  ringShape.holes.push(holePath);
+
+  const tubeGeo = new THREE.ExtrudeGeometry(ringShape, {
+    depth: 0.44,
+    bevelEnabled: true,
+    bevelThickness: 0.01,
+    bevelSize: 0.008,
+    bevelSegments: 2,
+    curveSegments: 16,
+  });
+  tubeGeo.translate(0, 0, -0.22);
+
+  const ceramicMat = new THREE.MeshStandardMaterial({ color: '#646d78', roughness: 0.82 });
   const positions = [
-    [-0.11, 0.09, 0],
-    [0.11, 0.09, 0],
-    [0, 0.26, 0],
+    [-0.105, 0.105, 0],
+    [0.105, 0.105, 0],
+    [0, 0.285, 0],
   ];
   for (const [tx, ty, tz] of positions) {
-    const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 0.42, 12, 1, true), tubeMat);
-    tube.rotation.x = Math.PI / 2;
-    tube.position.set(tx, ty, tz);
-    tube.material.side = THREE.DoubleSide;
-    g.add(tube);
+    const t = new THREE.Mesh(tubeGeo, ceramicMat);
+    t.position.set(tx, ty, tz);
+    g.add(t);
   }
-  return g;
+  return { group: g, swayable: false };
 }
 
-function buildLivestockMesh(item: LivestockItem): THREE.Group {
+function buildLivestockMesh(item: LivestockItem): { group: THREE.Group; tail?: THREE.Object3D } {
   const g = new THREE.Group();
   const baseColor = new THREE.Color(item.colorHex || '#38bdf8');
-  const bodyMat = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.4, metalness: 0.1 });
+  const bodyMat = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.35, metalness: 0.12 });
 
   if (item.category === 'cory') {
-    // 熊貓鼠魚：米白身軀 + 黑色眼帶與背斑
     const body = new THREE.Mesh(new THREE.SphereGeometry(0.11, 10, 8), bodyMat);
     body.scale.set(1.65, 0.85, 0.72);
     g.add(body);
@@ -217,14 +425,14 @@ function buildLivestockMesh(item: LivestockItem): THREE.Group {
     tail.rotation.z = -Math.PI / 2;
     tail.position.set(-0.2, 0, 0);
     g.add(tail);
-    return g;
+    return { group: g, tail };
   }
 
   if (item.category === 'shrimp') {
     const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.032, 0.09, 4, 6), bodyMat);
     body.rotation.z = Math.PI / 2;
     g.add(body);
-    return g;
+    return { group: g };
   }
 
   if (item.category === 'snail') {
@@ -232,10 +440,9 @@ function buildLivestockMesh(item: LivestockItem): THREE.Group {
     const stripeMat = new THREE.MeshStandardMaterial({ color: '#18181b', roughness: 0.7 });
     const stripe = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.014, 6, 12), stripeMat);
     g.add(shell, stripe);
-    return g;
+    return { group: g };
   }
 
-  // 小型魚（燈魚／金白雲山／女王燈／圓身魚）
   const isRound = item.category === 'round_fish';
   const body = new THREE.Mesh(new THREE.SphereGeometry(isRound ? 0.1 : 0.075, 10, 8), bodyMat);
   body.scale.set(isRound ? 1.3 : 2.1, isRound ? 1.2 : 0.72, 0.45);
@@ -245,18 +452,21 @@ function buildLivestockMesh(item: LivestockItem): THREE.Group {
     const neonMat = new THREE.MeshStandardMaterial({
       color: '#38bdf8',
       emissive: '#0284c7',
-      emissiveIntensity: 0.6,
+      emissiveIntensity: 0.65,
     });
     const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.028, 0.075), neonMat);
     stripe.position.set(0.02, 0.02, 0);
     g.add(stripe);
   }
 
-  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.1, 4), bodyMat);
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-0.14, 0, 0);
+  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.11, 4), bodyMat);
   tail.rotation.z = -Math.PI / 2;
-  tail.position.set(-0.18, 0, 0);
-  g.add(tail);
-  return g;
+  tail.position.set(-0.04, 0, 0);
+  tailPivot.add(tail);
+  g.add(tailPivot);
+  return { group: g, tail: tailPivot };
 }
 
 function buildEquipmentMesh(
@@ -277,29 +487,24 @@ function buildEquipmentMesh(
   const pipeMat = new THREE.MeshStandardMaterial({ color: '#2b3440', roughness: 0.45 });
 
   if (placement.visualType === 'sponge_filter') {
-    // 水妖精（單管黑色生化棉＋上方導氣管＋彎頭）
     const spongeH = Math.min(0.85, (waterTopY - maxSubH) * 0.48);
     const sponge = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, spongeH, 14), spongeMat);
     sponge.position.set(0, spongeH / 2 + 0.04, 0);
     g.add(sponge);
 
-    // 底部底座
     const base = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.19, 0.05, 14), darkPlastic);
     base.position.set(0, 0.025, 0);
     g.add(base);
 
-    // 垂直升降管（靠近水面）
     const pipeH = Math.max(0.35, waterTopY - maxSubH - spongeH - 0.15);
     const riser = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, pipeH, 10), pipeMat);
     riser.position.set(0, spongeH + 0.04 + pipeH / 2, 0);
     g.add(riser);
 
-    // 出水彎頭
     const nozzle = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.09, 0.09), darkPlastic);
     nozzle.position.set(0.05, spongeH + pipeH + 0.04, 0);
     g.add(nozzle);
 
-    // 細透明打氣軟管
     const airTube = new THREE.Mesh(
       new THREE.CylinderGeometry(0.015, 0.015, tankH - maxSubH + 0.25, 6),
       new THREE.MeshStandardMaterial({ color: '#cbd5e1', transparent: true, opacity: 0.6 })
@@ -314,28 +519,18 @@ function buildEquipmentMesh(
   }
 
   if (placement.visualType === 'hob_filter') {
-    // 外掛過濾器／外掛圓桶（缸內入水管＋底部黑色防吸蝦棉套＋跨壁 U 管＋缸外黑色主機）
     const tubeTopY = tankH + 0.06;
     const intakeBottomY = maxSubH + 0.28;
     const intakeH = Math.max(0.5, tubeTopY - intakeBottomY);
 
-    // 缸內入水管
-    const intakeTube = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.055, 0.055, intakeH, 10),
-      pipeMat
-    );
+    const intakeTube = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, intakeH, 10), pipeMat);
     intakeTube.position.set(0, intakeBottomY + intakeH / 2, 0);
     g.add(intakeTube);
 
-    // 底部防吸蝦黑色棉套
-    const guardSponge = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.145, 0.145, 0.42, 12),
-      spongeMat
-    );
+    const guardSponge = new THREE.Mesh(new THREE.CylinderGeometry(0.145, 0.145, 0.42, 12), spongeMat);
     guardSponge.position.set(0, intakeBottomY + 0.16, 0);
     g.add(guardSponge);
 
-    // 掛在缸壁外側的過濾盒主體（依位置自動掛在右側、左側或後側）
     const boxOffset =
       sideHint === 'right'
         ? new THREE.Vector3(0.46, 0, 0)
@@ -370,7 +565,6 @@ function buildEquipmentMesh(
   }
 
   if (placement.visualType === 'heater') {
-    // 加溫棒（透明石英玻璃管＋發熱絲微光＋黑色保護頭與吸盤）
     const heaterLen = 1.25;
     const glassTube = new THREE.Mesh(
       new THREE.CylinderGeometry(0.068, 0.068, heaterLen, 12),
@@ -385,19 +579,17 @@ function buildEquipmentMesh(
     glassTube.rotation.z = Math.PI / 2;
     g.add(glassTube);
 
-    // 內部加熱芯
     const core = new THREE.Mesh(
       new THREE.CylinderGeometry(0.032, 0.032, heaterLen * 0.72, 8),
       new THREE.MeshStandardMaterial({
         color: '#94a3b8',
         emissive: '#f97316',
-        emissiveIntensity: 0.35,
+        emissiveIntensity: 0.38,
       })
     );
     core.rotation.z = Math.PI / 2;
     g.add(core);
 
-    // 兩端黑色橡膠保護套
     const capLeft = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.082, 0.16, 12), darkPlastic);
     capLeft.rotation.z = Math.PI / 2;
     capLeft.position.set(-heaterLen / 2 - 0.04, 0, 0);
@@ -408,7 +600,6 @@ function buildEquipmentMesh(
     capRight.position.set(heaterLen / 2 + 0.06, 0, 0);
     g.add(capRight);
 
-    // 紅色指示燈小點
     const led = new THREE.Mesh(
       new THREE.SphereGeometry(0.025, 6, 6),
       new THREE.MeshBasicMaterial({ color: '#ef4444' })
@@ -416,7 +607,6 @@ function buildEquipmentMesh(
     led.position.set(heaterLen * 0.25, 0, 0.065);
     g.add(led);
 
-    // 旋轉成使用者設定的斜放角度
     const tiltRad = ((placement.tiltDeg ?? 25) * Math.PI) / 180;
     g.rotation.z = tiltRad;
 
@@ -433,75 +623,115 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
   livestock,
   previewWaterDropCm = 0,
   compact = false,
+  onUpdatePlantLayout,
+  onUpdateEquipmentPlacement,
+  onQuickAddPlant,
+  onDeletePlant,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
 
+  // 自由造景模擬模式（預設開啟，方便直接拖曳體驗）
+  const [sculptMode, setSculptMode] = useState(true);
+  const [selectedRef, setSelectedRef] = useState<{ kind: 'plant' | 'equipment'; id: string } | null>(
+    null
+  );
+
+  // 用 ref 保持最新狀態供 Three.js pointer event 讀取，避免重建整個 WebGL 場景
+  const sculptModeRef = useRef(sculptMode);
+  sculptModeRef.current = sculptMode;
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedRef?.id ?? null;
+
+  const callbacksRef = useRef({
+    onUpdatePlantLayout,
+    onUpdateEquipmentPlacement,
+    equipment,
+    plants,
+  });
+  callbacksRef.current = {
+    onUpdatePlantLayout,
+    onUpdateEquipmentPlacement,
+    equipment,
+    plants,
+  };
+
   const volumes = calculateTankVolumes(tank);
+
+  const selectedPlant = useMemo(
+    () => (selectedRef?.kind === 'plant' ? plants.find((p) => p.id === selectedRef.id) ?? null : null),
+    [selectedRef, plants]
+  );
+  const selectedEq = useMemo(
+    () =>
+      selectedRef?.kind === 'equipment'
+        ? equipment.find((e) => e.id === selectedRef.id) ?? null
+        : null,
+    [selectedRef, equipment]
+  );
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     const width = container.clientWidth || 640;
-    const height = container.clientHeight || 360;
+    const height = container.clientHeight || 400;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#07111f');
+    scene.background = new THREE.Color('#060f1c');
 
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 100);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.1;
+    renderer.toneMappingExposure = 1.15;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.06;
+    controls.dampingFactor = 0.07;
     controls.maxPolarAngle = Math.PI * 0.49;
-    controls.minDistance = 2.2;
+    controls.minDistance = 2.0;
     controls.maxDistance = 16;
     controlsRef.current = controls;
 
-    // 燈光設置（模擬上方跨燈＋柔和環境光）
-    const ambient = new THREE.AmbientLight('#c7e4ff', 0.9);
-    scene.add(ambient);
+    // 燈光設置（真實水草跨燈＋暖白主光＋水波青光補光）
+    scene.add(new THREE.AmbientLight('#cde7ff', 0.85));
 
-    const topLight = new THREE.DirectionalLight('#fff8eb', 1.6);
-    topLight.position.set(1.5, 6, 2.5);
+    const topLight = new THREE.DirectionalLight('#fffaf0', 1.75);
+    topLight.position.set(1.2, 6.5, 2.2);
     scene.add(topLight);
 
-    const fillLight = new THREE.DirectionalLight('#38bdf8', 0.55);
-    fillLight.position.set(-4, 2, -3);
-    scene.add(fillLight);
+    const rimLight = new THREE.DirectionalLight('#38bdf8', 0.6);
+    rimLight.position.set(-4, 2.5, -3.5);
+    scene.add(rimLight);
 
     // 尺寸縮放：10 cm = 1.0 unit
     const S = 0.1;
     const L = Math.max(1.2, tank.lengthCm * S);
     const W = Math.max(0.8, tank.widthCm * S);
     const H = Math.max(1.0, tank.heightCm * S);
+    const innerL = L - 0.06;
+    const innerW = W - 0.06;
 
-    // 預設相機距離自動配合魚缸大小
     const maxDim = Math.max(L, W, H);
-    camera.position.set(maxDim * 0.55, maxDim * 0.65, maxDim * 1.48);
-    controls.target.set(0, H * 0.45, 0);
+    camera.position.set(maxDim * 0.42, maxDim * 0.58, maxDim * 1.46);
+    controls.target.set(0, H * 0.44, 0);
     controls.update();
 
-    // 桌面木紋底座
+    // 木紋桌面與防滑墊
     const table = new THREE.Mesh(
-      new THREE.BoxGeometry(L + 1.4, 0.14, W + 1.1),
-      new THREE.MeshStandardMaterial({ color: '#3b2f26', roughness: 0.85 })
+      new THREE.BoxGeometry(L + 1.5, 0.14, W + 1.2),
+      new THREE.MeshStandardMaterial({ color: '#3b2e24', roughness: 0.85 })
     );
     table.position.set(0, -0.09, 0);
     scene.add(table);
 
-    // 黑色防滑墊
     const matMesh = new THREE.Mesh(
       new THREE.BoxGeometry(L + 0.04, 0.03, W + 0.04),
       new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.95 })
@@ -509,7 +739,15 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     matMesh.position.set(0, -0.005, 0);
     scene.add(matMesh);
 
-    // 上方 LED 跨燈架（示意）
+    // 魚缸黑色背卡（提升水草與魚隻對比質感）
+    const backCard = new THREE.Mesh(
+      new THREE.PlaneGeometry(L - 0.02, H - 0.02),
+      new THREE.MeshStandardMaterial({ color: '#09131f', roughness: 0.95 })
+    );
+    backCard.position.set(0, H / 2, -W / 2 - 0.006);
+    scene.add(backCard);
+
+    // 上方 LED 跨燈架
     const lampBar = new THREE.Mesh(
       new THREE.BoxGeometry(L * 0.96, 0.08, 0.36),
       new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.5, metalness: 0.4 })
@@ -519,20 +757,19 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
     const lampGlow = new THREE.Mesh(
       new THREE.PlaneGeometry(L * 0.9, 0.22),
-      new THREE.MeshBasicMaterial({ color: '#e0f2fe', side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: '#f0f9ff', side: THREE.DoubleSide })
     );
     lampGlow.rotation.x = Math.PI / 2;
     lampGlow.position.set(0, H + 0.075, 0);
     scene.add(lampGlow);
 
-    // 玻璃缸體（支援直角缸 / 彎角缸）
+    // 玻璃缸體（直角 / 前方圓弧彎角）
     const glassMat = new THREE.MeshPhysicalMaterial({
       color: '#bae6fd',
       transparent: true,
-      opacity: 0.16,
-      roughness: 0.08,
+      opacity: 0.13,
+      roughness: 0.06,
       metalness: 0.05,
-      transmission: 0.25,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -547,21 +784,22 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
     const edgeLines = new THREE.LineSegments(
       new THREE.EdgesGeometry(tankGeo, 20),
-      new THREE.LineBasicMaterial({ color: '#7dd3fc', transparent: true, opacity: 0.65 })
+      new THREE.LineBasicMaterial({ color: '#7dd3fc', transparent: true, opacity: 0.6 })
     );
     edgeLines.position.copy(glassMesh.position);
     scene.add(edgeLines);
 
-    // 依照上視圖方格逐格鋪設底砂（支援任意多區與重疊覆蓋）
+    // 分區底砂
     const texturesToDispose: THREE.Texture[] = [];
-    const innerL = L - 0.06;
-    const innerW = W - 0.06;
+    const woodTex = createWoodTexture();
+    const causticsTex = createCausticsTexture();
+    texturesToDispose.push(woodTex, causticsTex);
+
     const gridCols = tank.substrateGridCols || 16;
     const gridRows = tank.substrateGridRows || 10;
     const cellW = innerL / gridCols;
     const cellD = innerW / gridRows;
 
-    // 計算每個格點最終呈現的底砂材質與厚度（後建立的分區覆蓋先建立的）
     const cellGrid: Array<{ type: SubstrateType; depthCm: number } | null> = new Array(
       gridCols * gridRows
     ).fill(null);
@@ -583,7 +821,6 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const getSubMat = (type: SubstrateType) => {
       if (!materialCache.has(type)) {
         const tex = createSubstrateTexture(type);
-        tex.repeat.set(0.35, 0.35);
         texturesToDispose.push(tex);
         materialCache.set(type, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.92 }));
       }
@@ -591,7 +828,6 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     };
 
     let maxSubH = 0.02;
-    // 水平合併同列相鄰同材質同厚度的格子以減少 draw calls
     for (let r = 0; r < gridRows; r++) {
       let c = 0;
       while (c < gridCols) {
@@ -625,7 +861,22 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
     }
 
-    // 水體與水面（包含換水預覽高度下降）
+    // 水底焦散光影層（模擬水流波光粼粼）
+    const causticsPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04),
+      new THREE.MeshBasicMaterial({
+        map: causticsTex,
+        transparent: true,
+        opacity: 0.32,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    causticsPlane.rotation.x = -Math.PI / 2;
+    causticsPlane.position.set(0, maxSubH + 0.02, 0);
+    scene.add(causticsPlane);
+
+    // 水體與水面
     const marginUnits = (tank.waterMarginCm ?? 2) * S;
     const dropUnits = Math.max(0, previewWaterDropCm * S);
     const waterTopY = Math.max(maxSubH + 0.15, H - marginUnits - dropUnits);
@@ -636,7 +887,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshPhysicalMaterial({
         color: '#0ea5e9',
         transparent: true,
-        opacity: 0.14,
+        opacity: 0.11,
         roughness: 0.15,
         depthWrite: false,
       })
@@ -649,14 +900,32 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshPhysicalMaterial({
         color: '#7dd3fc',
         transparent: true,
-        opacity: 0.34,
-        roughness: 0.1,
+        opacity: 0.3,
+        roughness: 0.08,
         side: THREE.DoubleSide,
       })
     );
     waterSurface.rotation.x = -Math.PI / 2;
     waterSurface.position.set(0, waterTopY, 0);
     scene.add(waterSurface);
+
+    // 選取發光光環
+    const selectionRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.28, 0.35, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#22d3ee',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      })
+    );
+    selectionRing.rotation.x = -Math.PI / 2;
+    selectionRing.visible = false;
+    scene.add(selectionRing);
+
+    // 可互動拖曳物件清單
+    const interactiveHandles: InteractiveHandle[] = [];
+    const swayObjects: Array<{ group: THREE.Group; baseRotZ: number; phase: number }> = [];
 
     // 擺放硬體設備（水妖精、外掛過濾、加溫棒）
     const bubbleOrigins: THREE.Vector3[] = [];
@@ -680,31 +949,41 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const px = -innerL / 2 + 0.16 + p.positionX * (innerL - 0.32);
       const pz = -innerW / 2 + 0.16 + p.positionZ * (innerW - 0.32);
 
+      let baseY = maxSubH;
       if (p.visualType === 'heater') {
-        const py = maxSubH + 0.2 + (p.positionY ?? 0.48) * Math.max(0.3, waterHeight - 0.4);
-        eqMesh.position.set(px, py, pz);
+        baseY = maxSubH + 0.2 + (p.positionY ?? 0.48) * Math.max(0.3, waterHeight - 0.4);
+        eqMesh.position.set(px, baseY, pz);
       } else if (p.visualType === 'sponge_filter') {
-        eqMesh.position.set(px, maxSubH, pz);
+        baseY = maxSubH;
+        eqMesh.position.set(px, baseY, pz);
         if (bubbleOriginLocal) {
-          const worldOrigin = bubbleOriginLocal
-            .clone()
-            .multiplyScalar(scaleVal)
-            .add(eqMesh.position);
-          bubbleOrigins.push(worldOrigin);
+          bubbleOrigins.push(bubbleOriginLocal.clone().multiplyScalar(scaleVal).add(eqMesh.position));
         }
       } else if (p.visualType === 'hob_filter') {
-        // 外掛進水管貼近對應缸壁
-        const clampedX = sideHint === 'right' ? innerL / 2 - 0.18 : sideHint === 'left' ? -innerL / 2 + 0.18 : px;
+        baseY = 0;
+        const clampedX =
+          sideHint === 'right' ? innerL / 2 - 0.18 : sideHint === 'left' ? -innerL / 2 + 0.18 : px;
         const clampedZ = sideHint === 'back' ? -innerW / 2 + 0.18 : pz;
         eqMesh.position.set(clampedX, 0, clampedZ);
       }
 
+      eqMesh.userData.interactiveId = eq.id;
+      eqMesh.userData.interactiveKind = 'equipment';
       scene.add(eqMesh);
+
+      interactiveHandles.push({
+        kind: 'equipment',
+        id: eq.id,
+        label: eq.name,
+        group: eqMesh,
+        dragMode: p.visualType === 'heater' ? 'xy' : 'xz',
+        baseY,
+      });
     }
 
-    // 擺放水草與造景（支援位置 X/Z、大小縮放與旋轉角度）
+    // 擺放水草與造景
     for (const plant of plants) {
-      const mesh = buildPlantMesh(plant, H);
+      const { group: mesh, swayable } = buildOrganicPlantMesh(plant, H, woodTex);
       const scaleVal = plant.scale ?? 1.0;
       mesh.scale.setScalar(scaleVal);
       mesh.rotation.y = ((plant.rotationDeg ?? 0) * Math.PI) / 180;
@@ -717,17 +996,31 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const py = plant.zone === 'floating' ? waterTopY - 0.06 : maxSubH;
 
       mesh.position.set(px, py, pz);
+      mesh.userData.interactiveId = plant.id;
+      mesh.userData.interactiveKind = 'plant';
       scene.add(mesh);
+
+      if (swayable) {
+        swayObjects.push({ group: mesh, baseRotZ: mesh.rotation.z, phase: Math.random() * 6 });
+      }
+
+      interactiveHandles.push({
+        kind: 'plant',
+        id: plant.id,
+        label: plant.name,
+        group: mesh,
+        dragMode: 'xz',
+        baseY: py,
+      });
     }
 
-    // 擺放活體與建立游動動畫
+    // 擺放活體與建立平滑游動動畫
     const swimmers: AnimatedSwimmer[] = [];
     const activeLivestock = livestock.filter((l) => l.status !== 'deceased' && l.count > 0);
     for (const item of activeLivestock) {
-      // 視覺示意最多畫出 6 隻同種（例如 14 隻蝦畫 6 隻代表，保持畫面俐落）
       const visualCount = Math.min(item.count, item.category === 'shrimp' ? 6 : 5);
       for (let i = 0; i < visualCount; i++) {
-        const mesh = buildLivestockMesh(item);
+        const { group: mesh, tail } = buildLivestockMesh(item);
         const isBottom = item.category === 'cory';
         const isShrimp = item.category === 'shrimp';
         const isSnail = item.category === 'snail';
@@ -752,41 +1045,193 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         );
         scene.add(mesh);
 
+        const dirX = (Math.random() > 0.5 ? 1 : -1) * (0.6 + Math.random() * 0.4);
+        const dirZ = (Math.random() - 0.5) * 0.6;
         swimmers.push({
           group: mesh,
+          tail,
           kind: isBottom ? 'bottom' : isShrimp ? 'shrimp' : isSnail ? 'snail' : 'fish',
-          speed: isSnail ? 0.06 : isShrimp ? 0.18 : isBottom ? 0.32 : 0.42 + Math.random() * 0.25,
+          speed: isSnail ? 0.05 : isShrimp ? 0.16 : isBottom ? 0.28 : 0.38 + Math.random() * 0.22,
           phase: Math.random() * Math.PI * 2,
           baseY,
           bounds: { minX, maxX, minZ, maxZ },
-          dirX: (Math.random() > 0.5 ? 1 : -1) * (0.6 + Math.random() * 0.4),
-          dirZ: (Math.random() - 0.5) * 0.6,
+          dirX,
+          dirZ,
+          currentYaw: Math.atan2(-dirZ, dirX),
         });
       }
     }
 
-    // 氣泡上升效果（自動綁定在水妖精出氣口上方）
+    // 水妖精氣泡
     const bubbles: Array<{ mesh: THREE.Mesh; origin: THREE.Vector3 }> = [];
     if (bubbleOrigins.length > 0) {
-      const bubbleGeo = new THREE.SphereGeometry(0.024, 6, 6);
+      const bubbleGeo = new THREE.SphereGeometry(0.022, 6, 6);
       const bubbleMat = new THREE.MeshBasicMaterial({
         color: '#e0f2fe',
         transparent: true,
-        opacity: 0.6,
+        opacity: 0.65,
       });
       for (const origin of bubbleOrigins) {
         for (let i = 0; i < 8; i++) {
           const b = new THREE.Mesh(bubbleGeo, bubbleMat);
           b.position.set(
-            origin.x + (Math.random() - 0.5) * 0.1,
+            origin.x + (Math.random() - 0.5) * 0.08,
             origin.y + Math.random() * Math.max(0.2, waterTopY - origin.y),
-            origin.z + (Math.random() - 0.5) * 0.1
+            origin.z + (Math.random() - 0.5) * 0.08
           );
           scene.add(b);
           bubbles.push({ mesh: b, origin });
         }
       }
     }
+
+    // 3D Raycasting 拖曳互動系統
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const dragPlane = new THREE.Plane();
+    const hitPoint = new THREE.Vector3();
+    const dragOffset = new THREE.Vector3();
+    let draggingHandle: InteractiveHandle | null = null;
+    let movedDuringDrag = false;
+
+    const getNdc = (e: PointerEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const findInteractiveHandle = (obj: THREE.Object3D | null): InteractiveHandle | null => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (cur.userData.interactiveId) {
+          return interactiveHandles.find((h) => h.id === cur!.userData.interactiveId) || null;
+        }
+        cur = cur.parent;
+      }
+      return null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!sculptModeRef.current || e.button !== 0) return;
+      getNdc(e);
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      const roots = interactiveHandles.map((h) => h.group);
+      const hits = raycaster.intersectObjects(roots, true);
+      if (hits.length === 0) {
+        setSelectedRef(null);
+        return;
+      }
+
+      const handle = findInteractiveHandle(hits[0].object);
+      if (!handle) return;
+
+      draggingHandle = handle;
+      movedDuringDrag = false;
+      setSelectedRef({ kind: handle.kind, id: handle.id });
+      controls.enabled = false;
+      renderer.domElement.style.cursor = 'grabbing';
+
+      if (handle.dragMode === 'xy') {
+        dragPlane.setFromNormalAndCoplanarPoint(
+          new THREE.Vector3(0, 0, 1),
+          handle.group.position
+        );
+      } else {
+        dragPlane.setFromNormalAndCoplanarPoint(
+          new THREE.Vector3(0, 1, 0),
+          handle.group.position
+        );
+      }
+
+      if (raycaster.ray.intersectPlane(dragPlane, hitPoint)) {
+        dragOffset.copy(handle.group.position).sub(hitPoint);
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!sculptModeRef.current) return;
+      getNdc(e);
+      raycaster.setFromCamera(pointerNdc, camera);
+
+      if (draggingHandle) {
+        if (raycaster.ray.intersectPlane(dragPlane, hitPoint)) {
+          movedDuringDrag = true;
+          const target = hitPoint.add(dragOffset);
+          const minX = -innerL / 2 + 0.16;
+          const maxX = innerL / 2 - 0.16;
+          const minZ = -innerW / 2 + 0.16;
+          const maxZ = innerW / 2 - 0.16;
+
+          draggingHandle.group.position.x = THREE.MathUtils.clamp(target.x, minX, maxX);
+          if (draggingHandle.dragMode === 'xy') {
+            const minY = maxSubH + 0.2;
+            const maxY = waterTopY - 0.18;
+            draggingHandle.group.position.y = THREE.MathUtils.clamp(target.y, minY, maxY);
+          } else {
+            draggingHandle.group.position.z = THREE.MathUtils.clamp(target.z, minZ, maxZ);
+          }
+        }
+        return;
+      }
+
+      // 懸停提示手勢
+      const hits = raycaster.intersectObjects(
+        interactiveHandles.map((h) => h.group),
+        true
+      );
+      renderer.domElement.style.cursor = hits.length > 0 ? 'grab' : 'default';
+    };
+
+    const onPointerUp = () => {
+      if (!draggingHandle) return;
+      const finished = draggingHandle;
+      draggingHandle = null;
+      controls.enabled = true;
+      renderer.domElement.style.cursor = 'grab';
+
+      if (!movedDuringDrag) return;
+
+      const normX = THREE.MathUtils.clamp(
+        (finished.group.position.x - (-innerL / 2 + 0.22)) / Math.max(0.1, innerL - 0.44),
+        0.04,
+        0.96
+      );
+      const normZ = THREE.MathUtils.clamp(
+        (finished.group.position.z - (-innerW / 2 + 0.18)) / Math.max(0.1, innerW - 0.36),
+        0.08,
+        0.92
+      );
+
+      if (finished.kind === 'plant') {
+        callbacksRef.current.onUpdatePlantLayout?.(finished.id, {
+          positionX: Number(normX.toFixed(3)),
+          positionZ: Number(normZ.toFixed(3)),
+        });
+      } else {
+        const eq = callbacksRef.current.equipment.find((x) => x.id === finished.id);
+        if (eq?.placement) {
+          const nextPlacement: EquipmentPlacement = {
+            ...eq.placement,
+            positionX: Number(normX.toFixed(3)),
+            positionZ: Number(normZ.toFixed(3)),
+          };
+          if (finished.dragMode === 'xy') {
+            const normY = THREE.MathUtils.clamp(
+              (finished.group.position.y - (maxSubH + 0.2)) / Math.max(0.2, waterHeight - 0.4),
+              0.05,
+              0.95
+            );
+            nextPlacement.positionY = Number(normY.toFixed(3));
+          }
+          callbacksRef.current.onUpdateEquipmentPlacement?.(finished.id, nextPlacement);
+        }
+      }
+    };
+
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
 
     // 動畫迴圈
     let rafId = 0;
@@ -797,8 +1242,32 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.getElapsedTime();
 
-      // 水面微幅光影起伏
-      waterSurface.position.y = waterTopY + Math.sin(elapsed * 2.2) * 0.008;
+      // 水面波動＋焦散漂移
+      waterSurface.position.y = waterTopY + Math.sin(elapsed * 2.1) * 0.009;
+      causticsTex.offset.x = Math.sin(elapsed * 0.25) * 0.15;
+      causticsTex.offset.y = Math.cos(elapsed * 0.2) * 0.12;
+
+      // 水草隨水流輕輕搖曳
+      for (const sw of swayObjects) {
+        sw.group.rotation.z = sw.baseRotZ + Math.sin(elapsed * 1.4 + sw.phase) * 0.045;
+      }
+
+      // 選取光環跟隨選中物件
+      const activeHandle = selectedIdRef.current
+        ? interactiveHandles.find((h) => h.id === selectedIdRef.current)
+        : null;
+      if (activeHandle && sculptModeRef.current) {
+        selectionRing.visible = true;
+        selectionRing.position.set(
+          activeHandle.group.position.x,
+          Math.max(maxSubH + 0.03, activeHandle.group.position.y + 0.02),
+          activeHandle.group.position.z
+        );
+        const pulse = 1 + Math.sin(elapsed * 5) * 0.08;
+        selectionRing.scale.setScalar(pulse);
+      } else {
+        selectionRing.visible = false;
+      }
 
       // 氣泡上升
       for (const b of bubbles) {
@@ -808,7 +1277,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
       }
 
-      // 活體移動
+      // 活體平滑轉向＋擺尾游動
       for (const s of swimmers) {
         const move = s.speed * dt;
         s.group.position.x += s.dirX * move;
@@ -824,14 +1293,22 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
 
         if (s.kind === 'fish') {
-          s.group.position.y = s.baseY + Math.sin(elapsed * 2.5 + s.phase) * 0.05;
+          s.group.position.y = s.baseY + Math.sin(elapsed * 2.4 + s.phase) * 0.05;
         } else if (s.kind === 'bottom') {
-          s.group.position.y = s.baseY + Math.abs(Math.sin(elapsed * 3.0 + s.phase)) * 0.03;
+          s.group.position.y = s.baseY + Math.abs(Math.sin(elapsed * 3.0 + s.phase)) * 0.025;
         }
 
-        // 面向移動方向
+        // 平滑插值朝向
         const targetYaw = Math.atan2(-s.dirZ, s.dirX);
-        s.group.rotation.y = targetYaw;
+        let diff = targetYaw - s.currentYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        s.currentYaw += diff * Math.min(1, dt * 6);
+        s.group.rotation.y = s.currentYaw;
+
+        if (s.tail) {
+          s.tail.rotation.y = Math.sin(elapsed * 12 + s.phase) * 0.35;
+        }
       }
 
       controls.update();
@@ -842,7 +1319,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const handleResize = () => {
       if (!container) return;
       const w = container.clientWidth || 640;
-      const h = container.clientHeight || 360;
+      const h = container.clientHeight || 400;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
@@ -852,6 +1329,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
       texturesToDispose.forEach((t) => t.dispose());
       renderer.dispose();
@@ -863,77 +1343,291 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
     const maxDim = Math.max(tank.lengthCm, tank.widthCm, tank.heightCm) * 0.1;
-    const centerY = tank.heightCm * 0.045;
+    const centerY = tank.heightCm * 0.044;
     if (mode === 'front') {
-      cam.position.set(0, centerY + 0.25, maxDim * 1.55);
+      cam.position.set(0, centerY + 0.18, maxDim * 1.52);
     } else if (mode === 'top') {
-      cam.position.set(0, maxDim * 1.65, 0.35);
+      cam.position.set(0, maxDim * 1.68, 0.35);
     } else {
-      cam.position.set(maxDim * 0.55, maxDim * 0.65, maxDim * 1.48);
+      cam.position.set(maxDim * 0.42, maxDim * 0.58, maxDim * 1.46);
     }
     ctrl.target.set(0, centerY, 0);
     ctrl.update();
   };
 
+  const handleQuickSpawn = (item: (typeof QUICK_PALETTE)[number]) => {
+    if (!onQuickAddPlant) return;
+    const created: PlantItem = {
+      id: `pl-${Date.now()}`,
+      tankId: tank.id,
+      name: item.defaultName,
+      style: item.style,
+      zone: item.zone,
+      positionX: 0.45 + (Math.random() - 0.5) * 0.2,
+      positionZ: item.zone === 'foreground' ? 0.7 : item.zone === 'background' ? 0.28 : 0.5,
+      scale: 1.0,
+      rotationDeg: Math.round(Math.random() * 360),
+      count: 1,
+      status: 'thriving',
+      addedDate: new Date().toISOString().slice(0, 10),
+    };
+    onQuickAddPlant(created);
+    setSelectedRef({ kind: 'plant', id: created.id });
+  };
+
   return (
-    <div className="relative w-full overflow-hidden rounded-2xl border border-cyan-500/20 bg-slate-950">
-      <div
-        ref={containerRef}
-        className={`w-full cursor-grab active:cursor-grabbing ${compact ? 'h-56' : 'h-72 sm:h-88'}`}
-      />
+    <div className="space-y-2.5">
+      <div className="relative w-full overflow-hidden rounded-2xl border border-cyan-500/25 bg-slate-950 shadow-2xl">
+        <div
+          ref={containerRef}
+          className={`w-full ${compact ? 'h-60' : 'h-80 sm:h-[420px]'}`}
+        />
 
-      {/* 左上角尺寸與淨水量浮標 */}
-      <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-1.5">
-        <span className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-cyan-200 backdrop-blur border border-cyan-400/20">
-          {tank.lengthCm} × {tank.widthCm} × {tank.heightCm} cm（{tank.shape === 'curved' ? '彎角缸' : '直角缸'}）
-        </span>
-        <span className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-emerald-300 backdrop-blur border border-emerald-400/20">
-          淨水量約 {volumes.netLiters} L
-        </span>
-        {previewWaterDropCm > 0 && (
-          <span className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 backdrop-blur border border-amber-400/40">
-            預覽抽水 -{previewWaterDropCm} cm
+        {/* 左上角尺寸與淨水量浮標 */}
+        <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap gap-1.5">
+          <span className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-cyan-200 backdrop-blur border border-cyan-400/20">
+            {tank.lengthCm} × {tank.widthCm} × {tank.heightCm} cm（{tank.shape === 'curved' ? '彎角缸' : '直角缸'}）
           </span>
+          <span className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-emerald-300 backdrop-blur border border-emerald-400/20">
+            淨水量約 {volumes.netLiters} L
+          </span>
+        </div>
+
+        {/* 右上角：自由造景模式 vs 觀賞模式切換 */}
+        <div className="absolute top-3 right-3 flex items-center gap-1 rounded-xl border border-slate-700/80 bg-slate-900/85 p-1 text-xs backdrop-blur">
+          <button
+            type="button"
+            onClick={() => setSculptMode(true)}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
+              sculptMode ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Move className="h-3.5 w-3.5" />
+            自由造景
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSculptMode(false);
+              setSelectedRef(null);
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
+              !sculptMode ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            純觀賞
+          </button>
+        </div>
+
+        {/* 選中物件的懸浮快調工具列 */}
+        {sculptMode && (selectedPlant || selectedEq) && (
+          <div className="absolute bottom-12 left-1/2 z-10 flex -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-xl border border-cyan-400/40 bg-slate-950/90 px-3 py-2 text-xs text-slate-100 shadow-xl backdrop-blur">
+            <span className="font-bold text-cyan-300 pr-1 border-r border-slate-700">
+              {selectedPlant ? selectedPlant.name : selectedEq?.name}
+            </span>
+
+            {selectedPlant && onUpdatePlantLayout && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePlantLayout(selectedPlant.id, {
+                      rotationDeg: ((selectedPlant.rotationDeg ?? 0) - 20 + 360) % 360,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="向左旋轉"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePlantLayout(selectedPlant.id, {
+                      rotationDeg: ((selectedPlant.rotationDeg ?? 0) + 20) % 360,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="向右旋轉"
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePlantLayout(selectedPlant.id, {
+                      scale: Math.max(0.5, Number(((selectedPlant.scale ?? 1) - 0.1).toFixed(2))),
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="縮小"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdatePlantLayout(selectedPlant.id, {
+                      scale: Math.min(2.2, Number(((selectedPlant.scale ?? 1) + 0.1).toFixed(2))),
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="放大"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                {onQuickAddPlant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dup: PlantItem = {
+                        ...selectedPlant,
+                        id: `pl-${Date.now()}`,
+                        positionX: Math.min(0.92, selectedPlant.positionX + 0.08),
+                      };
+                      onQuickAddPlant(dup);
+                      setSelectedRef({ kind: 'plant', id: dup.id });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-emerald-500/25 text-emerald-300"
+                    title="複製一份"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                {onDeletePlant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeletePlant(selectedPlant.id);
+                      setSelectedRef(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-rose-500/30 text-rose-300"
+                    title="移除"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+
+            {selectedEq && selectedEq.placement && onUpdateEquipmentPlacement && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateEquipmentPlacement(selectedEq.id, {
+                      ...selectedEq.placement!,
+                      scale: Math.max(0.6, Number(((selectedEq.placement!.scale ?? 1) - 0.1).toFixed(2))),
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="縮小"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateEquipmentPlacement(selectedEq.id, {
+                      ...selectedEq.placement!,
+                      scale: Math.min(1.6, Number(((selectedEq.placement!.scale ?? 1) + 0.1).toFixed(2))),
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                  title="放大"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                {selectedEq.placement.visualType === 'heater' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateEquipmentPlacement(selectedEq.id, {
+                          ...selectedEq.placement!,
+                          tiltDeg: Math.max(-60, (selectedEq.placement!.tiltDeg ?? 25) - 10),
+                        })
+                      }
+                      className="rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                    >
+                      角度 -
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateEquipmentPlacement(selectedEq.id, {
+                          ...selectedEq.placement!,
+                          tiltDeg: Math.min(60, (selectedEq.placement!.tiltDeg ?? 25) + 10),
+                        })
+                      }
+                      className="rounded-lg bg-slate-800 px-2 py-1 hover:bg-cyan-500/25"
+                    >
+                      角度 +
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </div>
         )}
+
+        {/* 右下角視角切換鈕 */}
+        <div className="absolute right-3 bottom-3 flex gap-1.5">
+          <button
+            type="button"
+            onClick={() => setPresetView('angle')}
+            className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
+          >
+            立體角
+          </button>
+          <button
+            type="button"
+            onClick={() => setPresetView('front')}
+            className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
+          >
+            正視
+          </button>
+          <button
+            type="button"
+            onClick={() => setPresetView('top')}
+            className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
+          >
+            俯視
+          </button>
+        </div>
+
+        {/* 左下角操作提示 */}
+        <div className="pointer-events-none absolute bottom-3 left-3 hidden sm:block rounded-lg bg-slate-900/70 px-2.5 py-1 text-[11px] text-cyan-200/90 backdrop-blur">
+          {sculptMode
+            ? '直接點選並拖曳流木／石頭／蝦屋／水草／設備擺位・拖曳空白處旋轉視角'
+            : '純觀賞模式：拖曳旋轉視角・滾輪縮放'}
+        </div>
       </div>
 
-      {/* 右下角視角切換鈕 */}
-      <div className="absolute right-3 bottom-3 flex gap-1.5">
-        <button
-          type="button"
-          onClick={() => setPresetView('angle')}
-          className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
-        >
-          立體角
-        </button>
-        <button
-          type="button"
-          onClick={() => setPresetView('front')}
-          className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
-        >
-          正視
-        </button>
-        <button
-          type="button"
-          onClick={() => setPresetView('top')}
-          className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs text-slate-200 hover:bg-cyan-500/30 border border-slate-700/80 backdrop-blur transition"
-        >
-          俯視
-        </button>
-      </div>
-
-      {/* 左下角操作提示 */}
-      <div className="pointer-events-none absolute bottom-3 left-3 hidden sm:block rounded-lg bg-slate-900/65 px-2.5 py-1 text-[11px] text-slate-400 backdrop-blur">
-        拖曳旋轉視角・滾輪縮放
-      </div>
+      {/* 自由造景素材庫（點一下直接放到魚缸裡拖曳） */}
+      {sculptMode && onQuickAddPlant && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5 text-xs">
+          <span className="text-slate-400 font-semibold mr-1">自由造景素材（點擊放置）：</span>
+          {QUICK_PALETTE.map((item) => (
+            <button
+              key={item.style}
+              type="button"
+              onClick={() => handleQuickSpawn(item)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-950/80 px-2.5 py-1 text-slate-200 hover:border-emerald-400/60 hover:text-emerald-200 transition"
+            >
+              <Plus className="h-3 w-3 text-emerald-400" />
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
 
 /**
  * 建立前方兩角圓弧的彎角缸幾何體
- * 注意：2D Shape 經過 rotateX(-Math.PI / 2) 後，(x, y) 會映射到 (x, -y) 的 XZ 平面，
- * 因此將彎角圓弧畫在 y = -halfW，旋轉後即精準位於正視觀賞面 (+Z)。
  */
 function createCurvedTankGeometry(length: number, height: number, width: number, radius: number) {
   const halfL = length / 2;
@@ -941,13 +1635,12 @@ function createCurvedTankGeometry(length: number, height: number, width: number,
   const r = Math.min(radius, halfL * 0.38, halfW * 0.45);
 
   const shape = new THREE.Shape();
-  // 背面為 y = +halfW（旋轉後為 -Z 後方直角），正面為 y = -halfW（旋轉後為 +Z 前方彎角）
-  shape.moveTo(-halfL, halfW); // 左後直角
-  shape.lineTo(halfL, halfW); // 右後直角
+  shape.moveTo(-halfL, halfW);
+  shape.lineTo(halfL, halfW);
   shape.lineTo(halfL, -halfW + r);
-  shape.quadraticCurveTo(halfL, -halfW, halfL - r, -halfW); // 右前圓弧彎角
+  shape.quadraticCurveTo(halfL, -halfW, halfL - r, -halfW);
   shape.lineTo(-halfL + r, -halfW);
-  shape.quadraticCurveTo(-halfL, -halfW, -halfL, -halfW + r); // 左前圓弧彎角
+  shape.quadraticCurveTo(-halfL, -halfW, -halfL, -halfW + r);
   shape.lineTo(-halfL, halfW);
 
   const geo = new THREE.ExtrudeGeometry(shape, {

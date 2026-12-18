@@ -34,8 +34,9 @@ const PLANT_STYLE_LABELS: Record<PlantVisualStyle, string> = {
   rosette: '叢生闊葉（小榕／鐵皇冠）',
   moss: '莫絲／莫絲球',
   carpet: '前景草皮',
-  driftwood: '造景沉木',
-  cave: '躲避蝦屋／造景石',
+  driftwood: '自然流木／沉木',
+  rock: '造景青龍石／火山岩',
+  cave: '三孔躲避蝦屋',
 };
 
 const ZONE_LABELS: Record<PlantZone, string> = {

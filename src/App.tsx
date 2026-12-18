@@ -417,6 +417,36 @@ export default function App() {
                 equipment={tankEquipment}
                 plants={tankPlants}
                 livestock={tankLivestock}
+                onUpdatePlantLayout={(plantId, patch) => {
+                  commitDb((prev) => ({
+                    ...prev,
+                    plants: prev.plants.map((p) =>
+                      p.id === plantId ? { ...p, ...patch } : p
+                    ),
+                  }));
+                }}
+                onUpdateEquipmentPlacement={(eqId, placement) => {
+                  commitDb((prev) => ({
+                    ...prev,
+                    equipment: prev.equipment.map((e) =>
+                      e.id === eqId ? { ...e, placement } : e
+                    ),
+                  }));
+                }}
+                onQuickAddPlant={(item) => {
+                  commitDb((prev) => ({
+                    ...prev,
+                    plants: [...prev.plants, item],
+                  }));
+                  showToast(`已放置「${item.name}」，可直接在 3D 缸內拖曳擺位`);
+                }}
+                onDeletePlant={(plantId) => {
+                  commitDb((prev) => ({
+                    ...prev,
+                    plants: prev.plants.filter((p) => p.id !== plantId),
+                  }));
+                  showToast('已從魚缸移除該造景');
+                }}
               />
               <SceneLayoutControls
                 equipment={tankEquipment}

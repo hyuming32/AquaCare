@@ -89,6 +89,7 @@ export type PlantVisualStyle =
   | 'moss'
   | 'floating'
   | 'driftwood'
+  | 'rock'
   | 'cave';
 
 export type PlantZone = 'foreground' | 'midground' | 'background' | 'floating';
