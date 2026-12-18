@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import type { EquipmentItem, LivestockItem, PlantItem } from '../types/aquarium';
-import type { SubstrateTexturePair } from './proceduralTextures';
+import { createFishSkinTexture, type SubstrateTexturePair } from './proceduralTextures';
 
 export interface RealisticAssetContext {
   woodTextures: SubstrateTexturePair;
   rockTexture: THREE.CanvasTexture;
   snailTexture: THREE.CanvasTexture;
+  registerTexture?: (tex: THREE.Texture) => void;
 }
 
 function enableShadows(obj: THREE.Object3D, cast = true, receive = true) {
@@ -323,7 +324,96 @@ export function buildRealisticPlantMesh(
 }
 
 /**
- * 高擬真活體 3D 模型（熊貓鼠魚、紅蓮燈、金白雲山、女王燈、半透明米蝦、斑馬紋蜜蜂角螺）
+ * 參數化雕塑真實魚體幾何體（沿頭 +X 到尾 -X 依上下輪廓與寬度截面掃掠，自動生成完美側面 UV）
+ */
+function createSculptedFishBodyGeometry(
+  length: number,
+  topProfile: (t: number) => number,
+  bottomProfile: (t: number) => number,
+  widthProfile: (t: number) => number,
+  segsX = 18,
+  segsRing = 16
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let ix = 0; ix <= segsX; ix++) {
+    const t = ix / segsX; // 0 = 吻端 (+X), 1 = 尾柄 (-X)
+    const x = (0.5 - t) * length;
+    const yTop = topProfile(t);
+    const yBot = bottomProfile(t);
+    const yMid = (yTop + yBot) * 0.5;
+    const ry = Math.max(0.002, (yTop - yBot) * 0.5);
+    const rz = Math.max(0.002, widthProfile(t));
+
+    for (let ir = 0; ir <= segsRing; ir++) {
+      const a = (ir / segsRing) * Math.PI * 2;
+      const cosA = Math.cos(a); // +1 背脊, -1 腹部
+      const sinA = Math.sin(a);
+      const y = yMid + cosA * ry;
+      const z = sinA * rz;
+
+      positions.push(x, y, z);
+      // UV: u 沿頭→尾 (0→1)，v 沿背脊→腹部 (0→1)
+      const v = (1 - cosA) * 0.5;
+      uvs.push(t, 1 - v);
+    }
+  }
+
+  const stride = segsRing + 1;
+  for (let ix = 0; ix < segsX; ix++) {
+    for (let ir = 0; ir < segsRing; ir++) {
+      const a = ix * stride + ir;
+      const b = (ix + 1) * stride + ir;
+      const c = (ix + 1) * stride + (ir + 1);
+      const d = ix * stride + (ir + 1);
+      indices.push(a, b, d);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * 真實深叉燕尾鰭幾何體（XY 平面）
+ */
+function createForkedTailGeometry(length: number, height: number): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, height * 0.14);
+  shape.quadraticCurveTo(-length * 0.45, height * 0.48, -length, height * 0.55);
+  shape.quadraticCurveTo(-length * 0.65, height * 0.12, -length * 0.42, 0);
+  shape.quadraticCurveTo(-length * 0.65, -height * 0.12, -length, -height * 0.55);
+  shape.quadraticCurveTo(-length * 0.45, -height * 0.48, 0, -height * 0.14);
+  shape.closePath();
+  return new THREE.ShapeGeometry(shape, 8);
+}
+
+/**
+ * 真實流線背鰭／臀鰭幾何體
+ */
+function createStreamlinedFinGeometry(width: number, height: number, swept = true): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(width * 0.45, 0);
+  if (swept) {
+    shape.quadraticCurveTo(width * 0.1, height * 0.95, -width * 0.45, height);
+    shape.quadraticCurveTo(-width * 0.35, height * 0.35, -width * 0.55, 0);
+  } else {
+    shape.quadraticCurveTo(0, height * 1.05, -width * 0.45, height * 0.65);
+    shape.lineTo(-width * 0.45, 0);
+  }
+  shape.closePath();
+  return new THREE.ShapeGeometry(shape, 6);
+}
+
+/**
+ * 高擬真活體 3D 模型（流線雕塑魚體、深叉剪裁魚鰭、多節弓背米蝦、斑馬紋蜜蜂角螺）
  */
 export function buildRealisticLivestockMesh(
   item: LivestockItem,
@@ -332,79 +422,84 @@ export function buildRealisticLivestockMesh(
   const g = new THREE.Group();
   const baseColor = new THREE.Color(item.colorHex || '#38bdf8');
   const finMat = new THREE.MeshPhysicalMaterial({
-    color: '#f1f5f9',
+    color: '#e2e8f0',
     transparent: true,
-    opacity: 0.42,
-    roughness: 0.25,
+    opacity: 0.44,
+    roughness: 0.22,
     side: THREE.DoubleSide,
+    depthWrite: false,
   });
 
   if (item.category === 'cory') {
-    // 熊貓鼠魚：圓潤流線奶白身軀＋眼罩黑帶＋黑背鰭＋尾柄黑斑＋半透明胸鰭／尾鰭＋小鬍鬚
+    // 熊貓鼠魚：高拱圓背＋平坦貼底腹＋微下傾吻部＋專屬眼罩/尾柄黑帶貼圖＋黑背鰭＋透明深叉尾＋小鬍鬚
+    const skinTex = createFishSkinTexture('cory');
+    assets.registerTexture?.(skinTex);
+
+    const bodyLen = 0.38;
+    const bodyGeo = createSculptedFishBodyGeometry(
+      bodyLen,
+      (t) => Math.sin(Math.pow(t, 0.72) * Math.PI) * 0.105 + 0.015 * (1 - t), // 高拱背脊
+      (t) => -Math.sin(Math.pow(t, 0.85) * Math.PI) * 0.048 - 0.015 * (1 - t), // 平坦貼底腹
+      (t) => Math.sin(Math.pow(t, 0.78) * Math.PI) * 0.068
+    );
     const bodyMat = new THREE.MeshStandardMaterial({
-      color: '#f5ebd6',
-      roughness: 0.32,
-      metalness: 0.08,
+      map: skinTex,
+      roughness: 0.34,
+      metalness: 0.06,
     });
-    const darkMat = new THREE.MeshStandardMaterial({ color: '#181615', roughness: 0.45 });
+    g.add(new THREE.Mesh(bodyGeo, bodyMat));
 
-    const body = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 10), bodyMat);
-    body.scale.set(1.72, 0.88, 0.74);
-    g.add(body);
-
-    // 眼罩黑帶
-    const eyeBand = new THREE.Mesh(new THREE.CylinderGeometry(0.086, 0.082, 0.048, 12), darkMat);
-    eyeBand.rotation.z = Math.PI / 2 - 0.18;
-    eyeBand.position.set(0.095, 0.01, 0);
-    g.add(eyeBand);
-
-    // 雙眼高光
-    const eyeMat = new THREE.MeshStandardMaterial({ color: '#09090b', roughness: 0.1 });
-    for (const side of [-1, 1]) {
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.017, 6, 6), eyeMat);
-      eye.position.set(0.11, 0.028, side * 0.068);
-      g.add(eye);
-    }
-
-    // 可愛小鬍鬚（兩對）
-    const barbelMat = new THREE.MeshStandardMaterial({ color: '#d6c7ad', roughness: 0.6 });
-    for (const side of [-1, 1]) {
-      const barbel = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.002, 0.06, 4), barbelMat);
-      barbel.rotation.z = Math.PI / 3;
-      barbel.rotation.y = side * 0.35;
-      barbel.position.set(0.19, -0.035, side * 0.025);
-      g.add(barbel);
-    }
-
-    // 經典黑背鰭
-    const dorsal = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.15, 5), darkMat);
-    dorsal.scale.set(1.1, 1, 0.25);
-    dorsal.rotation.z = 0.22;
-    dorsal.position.set(0.02, 0.125, 0);
+    // 經典黑色三角高背鰭
+    const blackFinMat = new THREE.MeshStandardMaterial({
+      color: '#181512',
+      roughness: 0.45,
+      side: THREE.DoubleSide,
+    });
+    const dorsal = new THREE.Mesh(createStreamlinedFinGeometry(0.11, 0.11, true), blackFinMat);
+    dorsal.position.set(0.02, 0.088, 0);
     g.add(dorsal);
 
-    // 尾柄黑斑
-    const tailSpot = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), darkMat);
-    tailSpot.scale.set(0.85, 0.95, 0.65);
-    tailSpot.position.set(-0.145, 0.005, 0);
-    g.add(tailSpot);
+    // 脂鰭（鼠魚尾部小肉鰭）
+    const adipose = new THREE.Mesh(createStreamlinedFinGeometry(0.04, 0.032, true), finMat);
+    adipose.position.set(-0.11, 0.045, 0);
+    g.add(adipose);
 
-    // 半透明左右胸鰭
+    // 展開透明扇形胸鰭（貼底支撐感）
+    const pecGeo = createStreamlinedFinGeometry(0.09, 0.065, false);
     for (const side of [-1, 1]) {
-      const pec = new THREE.Mesh(new THREE.CircleGeometry(0.055, 6), finMat);
-      pec.rotation.x = Math.PI / 2 - side * 0.35;
-      pec.position.set(0.04, -0.045, side * 0.085);
+      const pec = new THREE.Mesh(pecGeo, finMat);
+      pec.rotation.x = Math.PI / 2 - side * 0.25;
+      pec.rotation.z = -0.35;
+      pec.position.set(0.06, -0.038, side * 0.052);
       g.add(pec);
     }
 
-    // 半透明叉形尾鰭（可擺動）
+    // 立體雙眼（銀環＋黑瞳）
+    const irisMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.2 });
+    const pupilMat = new THREE.MeshBasicMaterial({ color: '#050505' });
+    for (const side of [-1, 1]) {
+      const iris = new THREE.Mesh(new THREE.SphereGeometry(0.017, 8, 8), irisMat);
+      iris.position.set(0.105, 0.032, side * 0.046);
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.011, 6, 6), pupilMat);
+      pupil.position.set(0.109, 0.033, side * 0.056);
+      g.add(iris, pupil);
+    }
+
+    // 兩對彎曲小鬍鬚
+    const barbelMat = new THREE.MeshStandardMaterial({ color: '#d8c5a3', roughness: 0.6 });
+    for (const side of [-1, 1]) {
+      const bCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0.17, -0.022, side * 0.018),
+        new THREE.Vector3(0.205, -0.042, side * 0.035),
+        new THREE.Vector3(0.22, -0.055, side * 0.042),
+      ]);
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(bCurve, 6, 0.0035, 5, false), barbelMat));
+    }
+
+    // 深叉透明尾鰭（可擺動）
     const tailPivot = new THREE.Group();
-    tailPivot.position.set(-0.17, 0, 0);
-    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.14, 4), finMat);
-    tail.scale.set(1, 1, 0.18);
-    tail.rotation.z = -Math.PI / 2;
-    tail.position.set(-0.05, 0, 0);
-    tailPivot.add(tail);
+    tailPivot.position.set(-bodyLen * 0.47, 0.005, 0);
+    tailPivot.add(new THREE.Mesh(createForkedTailGeometry(0.125, 0.145), finMat));
     g.add(tailPivot);
 
     enableShadows(g, true, false);
@@ -412,52 +507,107 @@ export function buildRealisticLivestockMesh(
   }
 
   if (item.category === 'shrimp') {
-    // 晶瑩半透明米蝦（香吉士蝦 / 極火蝦）
+    // 真實弓背多節米蝦：頭胸甲＋6節弧形收細腹甲＋5片扇形尾扇＋彎曲長觸鬚＋眼柄黑眼＋5對步足
     const shellMat = new THREE.MeshPhysicalMaterial({
       color: baseColor,
       transparent: true,
-      opacity: 0.84,
-      roughness: 0.2,
-      metalness: 0.05,
-      transmission: 0.18,
+      opacity: 0.86,
+      roughness: 0.16,
+      metalness: 0.04,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.12,
     });
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.036, 10, 8), shellMat);
-    head.scale.set(1.45, 0.92, 0.85);
-    head.position.set(0.042, 0.008, 0);
-    g.add(head);
+    const innerCoreMat = new THREE.MeshStandardMaterial({
+      color: baseColor.clone().multiplyScalar(0.65),
+      roughness: 0.5,
+    });
 
-    const seg1 = new THREE.Mesh(new THREE.SphereGeometry(0.033, 10, 8), shellMat);
-    seg1.scale.set(1.3, 0.88, 0.8);
-    seg1.position.set(-0.01, 0.015, 0);
-    g.add(seg1);
+    // 頭胸甲（含前尖額角 Rostrum）
+    const carapaceCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.095, 0.012, 0),
+      new THREE.Vector3(0.06, 0.018, 0),
+      new THREE.Vector3(0.01, 0.022, 0),
+    ]);
+    const carapace = new THREE.Mesh(new THREE.TubeGeometry(carapaceCurve, 8, 0.026, 8, false), shellMat);
+    carapace.scale.set(1, 1.05, 0.82);
+    g.add(carapace);
 
-    const seg2 = new THREE.Mesh(new THREE.SphereGeometry(0.026, 8, 6), shellMat);
-    seg2.scale.set(1.35, 0.78, 0.72);
-    seg2.position.set(-0.055, 0.008, 0);
-    g.add(seg2);
+    // 前尖額角
+    const rostrum = new THREE.Mesh(new THREE.ConeGeometry(0.007, 0.036, 5), shellMat);
+    rostrum.rotation.z = -Math.PI / 2 + 0.15;
+    rostrum.position.set(0.11, 0.016, 0);
+    g.add(rostrum);
 
-    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.068, 5), shellMat);
-    tail.scale.set(1, 1, 0.35);
-    tail.rotation.z = -Math.PI / 2 - 0.32;
-    tail.position.set(-0.095, -0.006, 0);
-    g.add(tail);
+    // 頭胸甲內部微暗色內臟
+    const core = new THREE.Mesh(new THREE.SphereGeometry(0.017, 6, 6), innerCoreMat);
+    core.scale.set(1.4, 0.9, 0.7);
+    core.position.set(0.045, 0.018, 0);
+    g.add(core);
 
-    // 黑色小眼點
-    const eyeMat = new THREE.MeshBasicMaterial({ color: '#09090b' });
+    // 6 節弓形彎曲腹甲（漸細收尾）
+    const abdomenPts = [
+      new THREE.Vector3(0.015, 0.022, 0),
+      new THREE.Vector3(-0.015, 0.028, 0),
+      new THREE.Vector3(-0.045, 0.026, 0),
+      new THREE.Vector3(-0.072, 0.018, 0),
+      new THREE.Vector3(-0.096, 0.005, 0),
+      new THREE.Vector3(-0.116, -0.012, 0),
+    ];
+    for (let i = 0; i < abdomenPts.length - 1; i++) {
+      const r = 0.024 - i * 0.0032;
+      const segCurve = new THREE.LineCurve3(abdomenPts[i], abdomenPts[i + 1]);
+      const seg = new THREE.Mesh(new THREE.TubeGeometry(segCurve, 3, r, 7, false), shellMat);
+      seg.scale.set(1, 1.05, 0.8);
+      g.add(seg);
+    }
+
+    // 展開扇形尾扇（3 片薄扇葉）
+    const fanGeo = createLanceLeafGeometry(0.048, 0.014);
+    for (const yaw of [-0.38, 0, 0.38]) {
+      const fan = new THREE.Mesh(fanGeo, shellMat);
+      fan.position.set(-0.114, -0.012, 0);
+      fan.rotation.y = Math.PI + yaw;
+      fan.rotation.z = 0.42;
+      g.add(fan);
+    }
+
+    // 眼柄黑色複眼
+    const eyeMat = new THREE.MeshBasicMaterial({ color: '#050505' });
     for (const side of [-1, 1]) {
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.007, 5, 5), eyeMat);
-      eye.position.set(0.082, 0.02, side * 0.018);
+      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.0075, 6, 6), eyeMat);
+      eye.position.set(0.092, 0.024, side * 0.018);
       g.add(eye);
     }
 
-    // 細長前觸鬚
+    // 兩根優雅向後彎曲的長白觸鬚（TubeGeometry）
     const antMat = new THREE.MeshBasicMaterial({ color: '#f8fafc', transparent: true, opacity: 0.72 });
     for (const side of [-1, 1]) {
-      const ant = new THREE.Mesh(new THREE.CylinderGeometry(0.0028, 0.0015, 0.13, 4), antMat);
-      ant.rotation.z = Math.PI / 2 - 0.22;
-      ant.rotation.y = side * 0.35;
-      ant.position.set(0.125, 0.018, side * 0.025);
-      g.add(ant);
+      const antCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0.095, 0.015, side * 0.014),
+        new THREE.Vector3(0.145, 0.032, side * 0.042),
+        new THREE.Vector3(0.11, 0.055, side * 0.075),
+        new THREE.Vector3(0.02, 0.068, side * 0.092),
+      ]);
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(antCurve, 10, 0.0018, 4, false), antMat));
+    }
+
+    // 5 對細小彎曲步足與泳足
+    const legMat = new THREE.MeshStandardMaterial({
+      color: baseColor,
+      transparent: true,
+      opacity: 0.72,
+      roughness: 0.3,
+    });
+    for (let i = 0; i < 5; i++) {
+      const lx = 0.068 - i * 0.028;
+      for (const side of [-1, 1]) {
+        const legCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(lx, 0.002, side * 0.014),
+          new THREE.Vector3(lx + 0.01, -0.018, side * 0.026),
+          new THREE.Vector3(lx + 0.004, -0.035, side * 0.02),
+        ]);
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(legCurve, 4, 0.0022, 4, false), legMat));
+      }
     }
 
     enableShadows(g, true, false);
@@ -465,21 +615,21 @@ export function buildRealisticLivestockMesh(
   }
 
   if (item.category === 'snail') {
-    // 蜜蜂角螺：黃黑斑馬紋理球殼＋4 根可愛小角刺
+    // 蜜蜂角螺：黃黑斑馬紋理球殼＋4 根小角刺
     const shellMat = new THREE.MeshStandardMaterial({
       map: assets.snailTexture,
       roughness: 0.32,
       metalness: 0.08,
     });
-    const shell = new THREE.Mesh(new THREE.SphereGeometry(0.068, 14, 12), shellMat);
-    shell.scale.set(1.08, 0.86, 1.0);
+    const shell = new THREE.Mesh(new THREE.SphereGeometry(0.065, 14, 12), shellMat);
+    shell.scale.set(1.08, 0.85, 1.0);
     g.add(shell);
 
     const hornMat = new THREE.MeshStandardMaterial({ color: '#27272a', roughness: 0.5 });
     for (let i = 0; i < 4; i++) {
       const a = (i / 4) * Math.PI * 2 + 0.4;
-      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.01, 0.032, 5), hornMat);
-      horn.position.set(Math.cos(a) * 0.055, 0.032, Math.sin(a) * 0.055);
+      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.009, 0.03, 5), hornMat);
+      horn.position.set(Math.cos(a) * 0.052, 0.03, Math.sin(a) * 0.052);
       horn.rotation.z = -Math.cos(a) * 0.7;
       horn.rotation.x = Math.sin(a) * 0.7;
       g.add(horn);
@@ -489,59 +639,61 @@ export function buildRealisticLivestockMesh(
     return { group: g };
   }
 
-  // 燈魚／金白雲山／女王燈／圓身魚
+  // 小型游動魚（紅蓮燈／金白雲山／女王燈／圓身魚）：流線雕塑魚體＋真實皮膚貼圖＋深叉尾鰭＋背臀胸鰭
   const isRound = item.category === 'round_fish';
   const isTop = item.category === 'top_fish';
+  const skinKind =
+    item.category === 'tetra'
+      ? 'tetra'
+      : item.category === 'rasbora'
+        ? 'rasbora'
+        : isTop
+          ? 'top_fish'
+          : 'generic';
+  const skinTex = createFishSkinTexture(skinKind, item.colorHex);
+  assets.registerTexture?.(skinTex);
+
+  const bodyLen = isRound ? 0.32 : 0.34;
+  const maxH = isRound ? 0.125 : 0.058;
+  const maxW = isRound ? 0.035 : 0.032;
+
+  const bodyGeo = createSculptedFishBodyGeometry(
+    bodyLen,
+    (t) => Math.sin(Math.pow(t, 0.82) * Math.PI) * maxH,
+    (t) => -Math.sin(Math.pow(t, 0.78) * Math.PI) * maxH * 0.92,
+    (t) => Math.sin(Math.pow(t, 0.8) * Math.PI) * maxW
+  );
+
   const bodyMat = new THREE.MeshPhysicalMaterial({
-    color: item.category === 'tetra' ? '#e11d48' : baseColor,
-    roughness: 0.22,
-    metalness: 0.25,
+    map: skinTex,
+    roughness: 0.2,
+    metalness: item.category === 'tetra' ? 0.32 : 0.18,
+    emissive: item.category === 'tetra' ? '#0c4a6e' : '#000000',
+    emissiveIntensity: item.category === 'tetra' ? 0.35 : 0,
     transparent: isTop,
     opacity: isTop ? 0.78 : 1,
   });
+  g.add(new THREE.Mesh(bodyGeo, bodyMat));
 
-  const body = new THREE.Mesh(new THREE.SphereGeometry(isRound ? 0.1 : 0.072, 12, 10), bodyMat);
-  body.scale.set(isRound ? 1.35 : 2.25, isRound ? 1.25 : 0.68, 0.42);
-  g.add(body);
-
-  // 紅蓮燈專屬發光金屬電光藍條紋
-  if (item.category === 'tetra') {
-    const neonMat = new THREE.MeshStandardMaterial({
-      color: '#38bdf8',
-      emissive: '#0ea5e9',
-      emissiveIntensity: 1.15,
-      roughness: 0.15,
-    });
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.024, 0.068), neonMat);
-    stripe.position.set(0.02, 0.018, 0);
-    g.add(stripe);
-  }
-
-  // 雙眼（女王燈配發光冰藍眸！）
-  const eyeMat = isTop
+  // 立體雙眼（女王燈配發光冰藍大眼）
+  const irisMat = isTop
     ? new THREE.MeshStandardMaterial({
         color: '#38bdf8',
         emissive: '#38bdf8',
-        emissiveIntensity: 1.4,
+        emissiveIntensity: 1.5,
       })
-    : new THREE.MeshStandardMaterial({ color: '#09090b', roughness: 0.1 });
+    : new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.15 });
+  const pupilMat = new THREE.MeshBasicMaterial({ color: '#050505' });
+
   for (const side of [-1, 1]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.014, 6, 6), eyeMat);
-    eye.position.set(0.115, 0.012, side * 0.028);
-    g.add(eye);
+    const iris = new THREE.Mesh(new THREE.SphereGeometry(0.015, 8, 8), irisMat);
+    iris.position.set(bodyLen * 0.33, maxH * 0.16, side * (maxW * 0.72));
+    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.009, 6, 6), pupilMat);
+    pupil.position.set(bodyLen * 0.34, maxH * 0.16, side * (maxW * 0.95));
+    g.add(iris, pupil);
   }
 
-  // 半透明背鰭
-  const dorsal = new THREE.Mesh(new THREE.ConeGeometry(0.038, 0.08, 4), finMat);
-  dorsal.scale.set(1.2, 1, 0.18);
-  dorsal.rotation.z = 0.3;
-  dorsal.position.set(-0.01, 0.065, 0);
-  g.add(dorsal);
-
-  // 可擺動半透明叉形尾鰭
-  const tailPivot = new THREE.Group();
-  tailPivot.position.set(-0.145, 0, 0);
-  const tailFinMat =
+  const accentFinMat =
     item.category === 'rasbora'
       ? new THREE.MeshPhysicalMaterial({
           color: '#fb7185',
@@ -549,13 +701,34 @@ export function buildRealisticLivestockMesh(
           opacity: 0.72,
           roughness: 0.25,
           side: THREE.DoubleSide,
+          depthWrite: false,
         })
       : finMat;
-  const tail = new THREE.Mesh(new THREE.ConeGeometry(0.062, 0.125, 4), tailFinMat);
-  tail.scale.set(1, 1, 0.16);
-  tail.rotation.z = -Math.PI / 2;
-  tail.position.set(-0.045, 0, 0);
-  tailPivot.add(tail);
+
+  // 背鰭
+  const dorsal = new THREE.Mesh(createStreamlinedFinGeometry(0.085, 0.068, true), accentFinMat);
+  dorsal.position.set(-0.01, maxH * 0.85, 0);
+  g.add(dorsal);
+
+  // 臀鰭
+  const anal = new THREE.Mesh(createStreamlinedFinGeometry(0.075, 0.045, true), finMat);
+  anal.scale.y = -1;
+  anal.position.set(-0.05, -maxH * 0.65, 0);
+  g.add(anal);
+
+  // 左右小胸鰭
+  const pecGeo = createStreamlinedFinGeometry(0.055, 0.036, false);
+  for (const side of [-1, 1]) {
+    const pec = new THREE.Mesh(pecGeo, finMat);
+    pec.rotation.x = Math.PI / 2 - side * 0.45;
+    pec.position.set(0.04, -maxH * 0.3, side * (maxW * 0.8));
+    g.add(pec);
+  }
+
+  // 可擺動深叉燕尾鰭
+  const tailPivot = new THREE.Group();
+  tailPivot.position.set(-bodyLen * 0.48, 0, 0);
+  tailPivot.add(new THREE.Mesh(createForkedTailGeometry(0.115, isRound ? 0.15 : 0.115), accentFinMat));
   g.add(tailPivot);
 
   enableShadows(g, true, false);

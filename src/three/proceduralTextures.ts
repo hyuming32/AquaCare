@@ -8,7 +8,7 @@ export interface SubstrateTexturePair {
 }
 
 /**
- * 產生高解析度底砂彩圖與對應的凹凸貼圖（Bump Map）
+ * 產生高清晰度、粒粒分明的底砂彩圖與凹凸貼圖
  */
 export function createRealisticSubstrateTextures(type: SubstrateType): SubstrateTexturePair {
   const meta = SUBSTRATE_META[type];
@@ -26,62 +26,192 @@ export function createRealisticSubstrateTextures(type: SubstrateType): Substrate
 
   ctx.fillStyle = meta.color;
   ctx.fillRect(0, 0, size, size);
-  bctx.fillStyle = '#707070';
+  bctx.fillStyle = '#606060';
   bctx.fillRect(0, 0, size, size);
 
-  // 細砂表面先加上柔和波紋起伏
-  if (type === 'cory_river_sand' || type === 'white_sand') {
-    for (let y = 0; y < size; y += 6) {
-      const wave = Math.sin((y / size) * Math.PI * 10) * 14;
-      const shade = Math.round(128 + wave);
-      bctx.fillStyle = `rgb(${shade},${shade},${shade})`;
-      bctx.fillRect(0, y, size, 6);
+  if (type === 'american_silica') {
+    // 美國矽砂：明顯的多色粗礫石（白、米、棕、深灰、黑、琥珀），帶邊緣立體明暗
+    ctx.fillStyle = '#5e5346';
+    ctx.fillRect(0, 0, size, size);
+    const palette = ['#ebe3d5', '#c8b89f', '#8f775c', '#453c35', '#d4a66a', '#6d6a66', '#f5f0e6', '#a87d52'];
+    for (let i = 0; i < 1600; i++) {
+      const x = Math.random() * size;
+      const y = Math.random() * size;
+      const rx = 4 + Math.random() * 7;
+      const ry = 3 + Math.random() * 5.5;
+      const rot = Math.random() * Math.PI;
+      const col = palette[Math.floor(Math.random() * palette.length)];
+
+      // 礫石暗底邊
+      ctx.fillStyle = 'rgba(20,16,12,0.45)';
+      ctx.beginPath();
+      ctx.ellipse(x + 1.2, y + 1.2, rx, ry, rot, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 礫石本體
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 礫石高光點
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath();
+      ctx.ellipse(x - rx * 0.25, y - ry * 0.25, rx * 0.4, ry * 0.35, rot, 0, Math.PI * 2);
+      ctx.fill();
+
+      const h = 140 + Math.floor(Math.random() * 115);
+      bctx.fillStyle = `rgb(${h},${h},${h})`;
+      bctx.beginPath();
+      bctx.ellipse(x, y, rx * 0.9, ry * 0.9, rot, 0, Math.PI * 2);
+      bctx.fill();
     }
-  }
+  } else if (type === 'cory_river_sand' || type === 'white_sand') {
+    // Suisaku 水作鼠魚川砂：細緻溫潤米白／淺金微粒＋細碎深棕石英點
+    const base = type === 'white_sand' ? '#eae6dc' : '#e6d8bc';
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, size, size);
 
-  const count = type === 'cory_river_sand' || type === 'white_sand' ? 9000 : 4200;
-  for (let i = 0; i < count; i++) {
-    const x = Math.random() * size;
-    const y = Math.random() * size;
-    const r = (0.7 + Math.random() * 2.4) * Math.max(0.55, meta.grainScale);
+    const finePalette =
+      type === 'white_sand'
+        ? ['#f8f6f0', '#dcd8cd', '#cbc5b8', '#ffffff', '#b8b1a4']
+        : ['#f5ecda', '#dfcea9', '#cbb388', '#f9f3e6', '#b5996e', '#8c7250'];
 
-    if (type === 'american_silica') {
-      const palette = ['#ded3be', '#9c8870', '#584d43', '#c89b63', '#f0e9de', '#7c766e', '#b59271'];
-      ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
-    } else if (type === 'cory_river_sand') {
-      const palette = ['#f3e9d4', '#e5d6b7', '#d2be97', '#faf4e6', '#cbb48a'];
-      ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
-    } else if (type === 'aqua_soil') {
-      const palette = ['#2a2623', '#3b3630', '#1d1a18', '#46403a'];
-      ctx.fillStyle = palette[Math.floor(Math.random() * palette.length)];
-    } else {
+    for (let i = 0; i < 16000; i++) {
+      const x = Math.random() * size;
+      const y = Math.random() * size;
+      const r = 0.8 + Math.random() * 1.9;
+      ctx.fillStyle = finePalette[Math.floor(Math.random() * finePalette.length)];
+      ctx.fillRect(x, y, r, r);
+
+      const h = 100 + Math.floor(Math.random() * 150);
+      bctx.fillStyle = `rgb(${h},${h},${h})`;
+      bctx.fillRect(x, y, r, r);
+    }
+  } else if (type === 'aqua_soil') {
+    // 黑土：明顯圓粒黑褐顆粒
+    ctx.fillStyle = '#181512';
+    ctx.fillRect(0, 0, size, size);
+    const soilCols = ['#2e2924', '#3d3630', '#24201c', '#4a423a'];
+    for (let i = 0; i < 2400; i++) {
+      const x = Math.random() * size;
+      const y = Math.random() * size;
+      const r = 3 + Math.random() * 4.2;
+      ctx.fillStyle = soilCols[Math.floor(Math.random() * soilCols.length)];
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      const h = 150 + Math.floor(Math.random() * 105);
+      bctx.fillStyle = `rgb(${h},${h},${h})`;
+      bctx.beginPath();
+      bctx.arc(x, y, r * 0.85, 0, Math.PI * 2);
+      bctx.fill();
+    }
+  } else {
+    // 大磯砂等
+    for (let i = 0; i < 3200; i++) {
+      const x = Math.random() * size;
+      const y = Math.random() * size;
+      const r = 2 + Math.random() * 4.5;
       ctx.fillStyle = Math.random() > 0.5 ? meta.secondaryColor : meta.color;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
     }
-
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 凹凸高度點
-    const h = 100 + Math.floor(Math.random() * 145);
-    bctx.fillStyle = `rgb(${h},${h},${h})`;
-    bctx.beginPath();
-    bctx.arc(x, y, r * 0.95, 0, Math.PI * 2);
-    bctx.fill();
   }
 
   const map = new THREE.CanvasTexture(colorCanvas);
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(0.45, 0.45);
   map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
 
   const bumpMap = new THREE.CanvasTexture(bumpCanvas);
   bumpMap.wrapS = THREE.RepeatWrapping;
   bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.repeat.set(0.45, 0.45);
+  bumpMap.anisotropy = 8;
 
   return { map, bumpMap };
+}
+
+/**
+ * 魚體專屬花紋皮膚貼圖（依 X 軸頭→尾與 Y 軸腹→背上色）
+ */
+export function createFishSkinTexture(
+  kind: 'tetra' | 'cory' | 'rasbora' | 'top_fish' | 'generic',
+  baseHex = '#38bdf8'
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  if (kind === 'tetra') {
+    // 紅蓮燈：銀白底＋上半貫穿霓虹青藍帶＋後半鮮紅寶石腹
+    const bg = ctx.createLinearGradient(0, 0, 0, 128);
+    bg.addColorStop(0, '#475569');
+    bg.addColorStop(0.45, '#e2e8f0');
+    bg.addColorStop(1, '#f8fafc');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 128);
+
+    // 後半段鮮紅帶
+    const redGrad = ctx.createLinearGradient(85, 0, 256, 0);
+    redGrad.addColorStop(0, 'rgba(239,68,68,0)');
+    redGrad.addColorStop(0.25, '#ef4444');
+    redGrad.addColorStop(1, '#dc2626');
+    ctx.fillStyle = redGrad;
+    ctx.fillRect(85, 62, 171, 66);
+
+    // 貫穿霓虹電光藍帶
+    const neonGrad = ctx.createLinearGradient(0, 34, 0, 62);
+    neonGrad.addColorStop(0, '#0284c7');
+    neonGrad.addColorStop(0.5, '#38bdf8');
+    neonGrad.addColorStop(1, '#0ea5e9');
+    ctx.fillStyle = neonGrad;
+    ctx.fillRect(18, 36, 200, 24);
+  } else if (kind === 'cory') {
+    // 熊貓鼠魚：暖米白底＋精準眼罩黑帶＋背脊微粉褐＋尾柄黑環
+    const bg = ctx.createLinearGradient(0, 0, 0, 128);
+    bg.addColorStop(0, '#d9c4a3');
+    bg.addColorStop(0.5, '#f2e6cf');
+    bg.addColorStop(1, '#faf5ea');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 128);
+
+    // 眼罩黑帶
+    ctx.fillStyle = '#181512';
+    ctx.fillRect(36, 0, 28, 92);
+
+    // 尾柄黑帶
+    ctx.fillStyle = '#181512';
+    ctx.fillRect(202, 10, 28, 108);
+  } else if (kind === 'rasbora') {
+    // 金白雲山：溫潤金橘背＋銀亮側線＋淺白腹
+    const bg = ctx.createLinearGradient(0, 0, 0, 128);
+    bg.addColorStop(0, '#d97706');
+    bg.addColorStop(0.45, '#fbbf24');
+    bg.addColorStop(0.6, '#fef3c7');
+    bg.addColorStop(1, '#fffbeb');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 128);
+  } else if (kind === 'top_fish') {
+    // 女王燈：清透青銀流線
+    const bg = ctx.createLinearGradient(0, 0, 0, 128);
+    bg.addColorStop(0, '#94a3b8');
+    bg.addColorStop(0.5, '#cbd5e1');
+    bg.addColorStop(1, '#e2e8f0');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 256, 128);
+  } else {
+    ctx.fillStyle = baseHex;
+    ctx.fillRect(0, 0, 256, 128);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
 
 /**
@@ -225,71 +355,4 @@ export function createNeriteSnailTexture(): THREE.CanvasTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
-}
-
-/**
- * 產生柔和動態水底焦散光網貼圖
- */
-export function createRealisticCausticsTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext('2d')!;
-  ctx.clearRect(0, 0, 512, 512);
-
-  for (let i = 0; i < 65; i++) {
-    const x = Math.random() * 512;
-    const y = Math.random() * 512;
-    const rx = 24 + Math.random() * 52;
-    const ry = 14 + Math.random() * 34;
-    const rot = Math.random() * Math.PI;
-
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.22)';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(240, 249, 255, 0.36)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.ellipse(x, y, rx * 0.92, ry * 0.92, rot, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1.8, 1.2);
-  return tex;
-}
-
-/**
- * 產生水中體積光束（耶穌光）漸層貼圖
- */
-export function createGodRayTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
-
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, 'rgba(224, 242, 254, 0.34)');
-  grad.addColorStop(0.45, 'rgba(125, 211, 252, 0.14)');
-  grad.addColorStop(1, 'rgba(14, 165, 233, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 256);
-
-  // 左右柔邊遮罩
-  ctx.globalCompositeOperation = 'destination-in';
-  const sideGrad = ctx.createLinearGradient(0, 0, 256, 0);
-  sideGrad.addColorStop(0, 'rgba(0,0,0,0)');
-  sideGrad.addColorStop(0.25, 'rgba(0,0,0,1)');
-  sideGrad.addColorStop(0.5, 'rgba(0,0,0,0.85)');
-  sideGrad.addColorStop(0.75, 'rgba(0,0,0,1)');
-  sideGrad.addColorStop(1, 'rgba(0,0,0,0)');
-  ctx.fillStyle = sideGrad;
-  ctx.fillRect(0, 0, 256, 256);
-
-  return new THREE.CanvasTexture(canvas);
 }

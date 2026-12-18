@@ -26,9 +26,7 @@ import type {
 import { calculateTankVolumes } from '../utils/calculations';
 import {
   createDriftwoodTextures,
-  createGodRayTexture,
   createNeriteSnailTexture,
-  createRealisticCausticsTexture,
   createRealisticSubstrateTextures,
   createRockTexture,
   createWalnutDeskTexture,
@@ -275,26 +273,20 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const woodTextures = createDriftwoodTextures();
     const rockTexture = createRockTexture();
     const snailTexture = createNeriteSnailTexture();
-    const causticsTex1 = createRealisticCausticsTexture();
-    const causticsTex2 = createRealisticCausticsTexture();
-    causticsTex2.repeat.set(1.4, 1.0);
-    const godRayTex = createGodRayTexture();
 
     texturesToDispose.push(
       deskTex,
       woodTextures.map,
       woodTextures.bumpMap,
       rockTexture,
-      snailTexture,
-      causticsTex1,
-      causticsTex2,
-      godRayTex
+      snailTexture
     );
 
     const assetCtx: RealisticAssetContext = {
       woodTextures,
       rockTexture,
       snailTexture,
+      registerTexture: (tex) => texturesToDispose.push(tex),
     };
 
     // 胡桃木紋理桌面（接收魚缸柔和陰影）
@@ -334,13 +326,49 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           new THREE.MeshStandardMaterial({
             map: pair.map,
             bumpMap: pair.bumpMap,
-            bumpScale: type === 'cory_river_sand' ? 0.022 : 0.045,
-            roughness: 0.88,
-            metalness: 0.02,
+            bumpScale: type === 'cory_river_sand' ? 0.035 : 0.065,
+            roughness: 0.9,
+            metalness: 0.0,
           })
         );
       }
       return materialCache.get(type)!;
+    };
+
+    // 依世界座標比例計算底砂方塊 UV，確保不論分區寬窄都能無縫平鋪、粒粒分明、絕不拉伸
+    const createTiledSubstrateBox = (
+      segL: number,
+      subH: number,
+      segD: number,
+      centerX: number,
+      centerZ: number,
+      type: SubstrateType
+    ) => {
+      const geo = new THREE.BoxGeometry(segL + 0.002, subH, segD + 0.002);
+      const pos = geo.attributes.position;
+      const norm = geo.attributes.normal;
+      const uv = geo.attributes.uv;
+      // 美國矽砂顆粒較大、鼠魚川砂細密
+      const density = type === 'cory_river_sand' || type === 'white_sand' ? 1.55 : 1.15;
+      for (let i = 0; i < pos.count; i++) {
+        const wx = pos.getX(i) + centerX;
+        const wy = pos.getY(i) + subH / 2;
+        const wz = pos.getZ(i) + centerZ;
+        const ny = Math.abs(norm.getY(i));
+        const nx = Math.abs(norm.getX(i));
+        if (ny > 0.5) {
+          // 頂面／底面：使用世界 XZ
+          uv.setXY(i, wx * density, wz * density);
+        } else if (nx > 0.5) {
+          // 左右側面：使用世界 ZY
+          uv.setXY(i, wz * density, wy * density);
+        } else {
+          // 前後玻璃側面（看得到底砂剖面顆粒！）：使用世界 XY
+          uv.setXY(i, wx * density, wy * density);
+        }
+      }
+      uv.needsUpdate = true;
+      return geo;
     };
 
     // 主控魚缸容器
@@ -450,7 +478,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         const posZ = -innerW / 2 + cellD * r + cellD / 2;
 
         const subMesh = new THREE.Mesh(
-          new THREE.BoxGeometry(segL + 0.002, subH, cellD + 0.002),
+          createTiledSubstrateBox(segL, subH, cellD, posX, posZ, cell.type),
           getSubMat(cell.type)
         );
         subMesh.position.set(posX, subH / 2 + 0.01, posZ);
@@ -460,36 +488,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
     }
 
-    // 雙層動態水底焦散光網
-    const causticsPlane1 = new THREE.Mesh(
-      new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04),
-      new THREE.MeshBasicMaterial({
-        map: causticsTex1,
-        transparent: true,
-        opacity: 0.34,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    causticsPlane1.rotation.x = -Math.PI / 2;
-    causticsPlane1.position.set(0, maxSubH + 0.018, 0);
-    mainRoot.add(causticsPlane1);
-
-    const causticsPlane2 = new THREE.Mesh(
-      new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04),
-      new THREE.MeshBasicMaterial({
-        map: causticsTex2,
-        transparent: true,
-        opacity: 0.22,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    causticsPlane2.rotation.x = -Math.PI / 2;
-    causticsPlane2.position.set(0, maxSubH + 0.024, 0);
-    mainRoot.add(causticsPlane2);
-
-    // 水體、水面與水面彎月反光線
+    // 水體、水面與水面彎月反光線（已移除不自然的亮光圈圈與光片，保持清澈透亮）
     const marginUnits = (tank.waterMarginCm ?? 2) * S;
     const dropUnits = Math.max(0, previewWaterDropCm * S);
     const waterTopY = Math.max(maxSubH + 0.15, H - marginUnits - dropUnits);
@@ -500,7 +499,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshPhysicalMaterial({
         color: '#0ea5e9',
         transparent: true,
-        opacity: 0.08,
+        opacity: 0.06,
         roughness: 0.12,
         depthWrite: false,
       })
@@ -513,7 +512,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshPhysicalMaterial({
         color: '#bae6fd',
         transparent: true,
-        opacity: 0.32,
+        opacity: 0.26,
         roughness: 0.06,
         metalness: 0.08,
         clearcoat: 1.0,
@@ -532,58 +531,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         new THREE.Vector3(innerL / 2, waterTopY, innerW / 2),
         new THREE.Vector3(-innerL / 2, waterTopY, innerW / 2),
       ]),
-      new THREE.LineBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.72 })
+      new THREE.LineBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.65 })
     );
     mainRoot.add(meniscus);
-
-    // 水中體積光束（耶穌光）
-    const godRayPlanes: THREE.Mesh[] = [];
-    const rayCount = 4;
-    for (let i = 0; i < rayCount; i++) {
-      const rayMat = new THREE.MeshBasicMaterial({
-        map: godRayTex,
-        transparent: true,
-        opacity: 0.24,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: THREE.DoubleSide,
-      });
-      const ray = new THREE.Mesh(
-        new THREE.PlaneGeometry(innerL * 0.26, waterHeight * 0.92),
-        rayMat
-      );
-      ray.position.set(
-        -innerL * 0.32 + (i / (rayCount - 1)) * (innerL * 0.64),
-        maxSubH + waterHeight * 0.52,
-        (i % 2 === 0 ? -1 : 1) * innerW * 0.14
-      );
-      ray.rotation.z = -0.14 + (i % 2) * 0.05;
-      ray.rotation.y = (i - 1.5) * 0.12;
-      mainRoot.add(ray);
-      godRayPlanes.push(ray);
-    }
-
-    // 水中微小懸浮光塵（增添水體立體通透感）
-    const dustCount = 45;
-    const dustPositions = new Float32Array(dustCount * 3);
-    for (let i = 0; i < dustCount; i++) {
-      dustPositions[i * 3] = (Math.random() - 0.5) * (innerL - 0.15);
-      dustPositions[i * 3 + 1] = maxSubH + 0.12 + Math.random() * (waterHeight - 0.2);
-      dustPositions[i * 3 + 2] = (Math.random() - 0.5) * (innerW - 0.15);
-    }
-    const dustGeo = new THREE.BufferGeometry();
-    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
-    const dustPoints = new THREE.Points(
-      dustGeo,
-      new THREE.PointsMaterial({
-        color: '#e0f2fe',
-        size: 0.022,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false,
-      })
-    );
-    mainRoot.add(dustPoints);
 
     // 選取發光光環
     const selectionRing = new THREE.Mesh(
@@ -920,7 +870,10 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         const segD = cCellD * (z.rowSpan ?? cRows);
         const px = -cInnerL / 2 + cCellW * (z.col ?? 0) + segL / 2;
         const pz = -cInnerW / 2 + cCellD * (z.row ?? 0) + segD / 2;
-        const m = new THREE.Mesh(new THREE.BoxGeometry(segL, subH, segD), getSubMat(z.type));
+        const m = new THREE.Mesh(
+          createTiledSubstrateBox(segL, subH, segD, px, pz, z.type),
+          getSubMat(z.type)
+        );
         m.position.set(px, subH / 2 + 0.01, pz);
         m.receiveShadow = true;
         compRoot.add(m);
@@ -1160,27 +1113,8 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.getElapsedTime();
 
-      // 水面波紋＋雙層逆向焦散流動＋體積光呼吸
+      // 水面微幅起伏
       waterSurface.position.y = waterTopY + Math.sin(elapsed * 2.0) * 0.008;
-      causticsTex1.offset.x = Math.sin(elapsed * 0.22) * 0.18;
-      causticsTex1.offset.y = Math.cos(elapsed * 0.18) * 0.14;
-      causticsTex2.offset.x = -Math.cos(elapsed * 0.16) * 0.15;
-      causticsTex2.offset.y = Math.sin(elapsed * 0.24) * 0.12;
-
-      for (let i = 0; i < godRayPlanes.length; i++) {
-        const mat = godRayPlanes[i].material as THREE.MeshBasicMaterial;
-        mat.opacity = 0.16 + Math.sin(elapsed * 0.8 + i * 1.4) * 0.06;
-      }
-
-      // 微小光塵緩慢漂流
-      const dPos = dustGeo.attributes.position as THREE.BufferAttribute;
-      for (let i = 0; i < dustCount; i++) {
-        let dy = dPos.getY(i) + Math.sin(elapsed * 0.6 + i) * dt * 0.015;
-        if (dy > waterTopY - 0.08) dy = maxSubH + 0.12;
-        if (dy < maxSubH + 0.08) dy = waterTopY - 0.12;
-        dPos.setY(i, dy);
-      }
-      dPos.needsUpdate = true;
 
       // 水草隨水流輕輕搖曳
       for (const sw of swayObjects) {
