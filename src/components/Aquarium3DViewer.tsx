@@ -63,6 +63,11 @@ interface AnimatedSwimmer {
   shrimpState?: 'resting' | 'flying';
   shrimpTimer?: number;
   shrimpTarget?: THREE.Vector3;
+  // 蜜蜂角螺專屬：緊貼前後左右四面玻璃缸壁爬行
+  snailWall?: 'front' | 'back' | 'left' | 'right';
+  snailU?: number; // 沿該面玻璃的水平座標
+  snailDu?: number;
+  snailDy?: number;
 }
 
 interface InteractiveHandle {
@@ -669,8 +674,8 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
 
-  // 自由造景模擬模式（預設開啟，方便直接拖曳體驗）
-  const [sculptMode, setSculptMode] = useState(true);
+  // 預設為「純觀賞」模式（不誤觸造景），需要擺設時可切換為「自由造景」
+  const [sculptMode, setSculptMode] = useState(false);
   const [selectedRef, setSelectedRef] = useState<{ kind: 'plant' | 'equipment'; id: string } | null>(
     null
   );
@@ -992,9 +997,25 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     selectionRing.visible = false;
     mainRoot.add(selectionRing);
 
-    // 可互動拖曳物件清單
+    // 可互動拖曳物件清單與實體障礙物（硬體設備＋非植物硬造景，魚蝦不可穿過）
     const interactiveHandles: InteractiveHandle[] = [];
     const swayObjects: Array<{ group: THREE.Group; baseRotZ: number; phase: number }> = [];
+    const solidObstacles: THREE.Box3[] = [];
+    const tankInnerBox = new THREE.Box3(
+      new THREE.Vector3(-innerL / 2, maxSubH, -innerW / 2),
+      new THREE.Vector3(innerL / 2, waterTopY, innerW / 2)
+    );
+
+    const registerObstacleFromObject = (obj: THREE.Object3D) => {
+      obj.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(obj);
+      // 轉回 mainRoot 局部座標並裁切在魚缸內部（排除掛在缸外的外掛盒）
+      box.translate(new THREE.Vector3(-mainRoot.position.x, -mainRoot.position.y, -mainRoot.position.z));
+      box.intersect(tankInnerBox);
+      if (!box.isEmpty()) {
+        solidObstacles.push(box);
+      }
+    };
 
     // 擺放硬體設備（水妖精、外掛過濾、加溫棒）
     const bubbleOrigins: THREE.Vector3[] = [];
@@ -1039,6 +1060,8 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       eqMesh.userData.interactiveId = eq.id;
       eqMesh.userData.interactiveKind = 'equipment';
       mainRoot.add(eqMesh);
+      // 註冊所有硬體設備為不可穿透障礙物
+      registerObstacleFromObject(eqMesh);
 
       interactiveHandles.push({
         kind: 'equipment',
@@ -1050,7 +1073,8 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       });
     }
 
-    // 擺放水草與造景
+    // 擺放水草與造景（植物允許穿梭；沉木／青龍石／蝦屋註冊為不可撞穿障礙物）
+    const SOLID_DECOR_STYLES: PlantVisualStyle[] = ['driftwood', 'rock', 'cave'];
     for (const plant of plants) {
       const { group: mesh, swayable } = buildOrganicPlantMesh(plant, H, woodTex);
       const scaleVal = plant.scale ?? 1.0;
@@ -1069,6 +1093,10 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       mesh.userData.interactiveKind = 'plant';
       mainRoot.add(mesh);
 
+      if (SOLID_DECOR_STYLES.includes(plant.style)) {
+        registerObstacleFromObject(mesh);
+      }
+
       if (swayable) {
         swayObjects.push({ group: mesh, baseRotZ: mesh.rotation.z, phase: Math.random() * 6 });
       }
@@ -1082,6 +1110,40 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         baseY: py,
       });
     }
+
+    // 輔助函式：檢查某個 3D 座標是否與硬體／硬造景障礙物重疊
+    const tmpClosest = new THREE.Vector3();
+    const isInsideObstacle = (x: number, y: number, z: number, pad: number) => {
+      const pt = new THREE.Vector3(x, y, z);
+      for (const box of solidObstacles) {
+        box.clampPoint(pt, tmpClosest);
+        if (pt.distanceTo(tmpClosest) < pad) return true;
+      }
+      return false;
+    };
+
+    // 輔助函式：將蜜蜂角螺的 (wall, u, y) 精準貼齊對應的內側玻璃壁
+    const wallInset = 0.055;
+    const placeSnailOnWall = (
+      mesh: THREE.Group,
+      wall: 'front' | 'back' | 'left' | 'right',
+      u: number,
+      y: number
+    ) => {
+      if (wall === 'front') {
+        mesh.position.set(u, y, innerW / 2 - wallInset);
+        mesh.rotation.set(Math.PI / 2, 0, 0);
+      } else if (wall === 'back') {
+        mesh.position.set(u, y, -innerW / 2 + wallInset);
+        mesh.rotation.set(-Math.PI / 2, 0, 0);
+      } else if (wall === 'left') {
+        mesh.position.set(-innerL / 2 + wallInset, y, u);
+        mesh.rotation.set(0, 0, -Math.PI / 2);
+      } else {
+        mesh.position.set(innerL / 2 - wallInset, y, u);
+        mesh.rotation.set(0, 0, Math.PI / 2);
+      }
+    };
 
     // 擺放活體與建立平滑游動＋避撞動畫
     const swimmers: AnimatedSwimmer[] = [];
@@ -1099,29 +1161,58 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         const maxX = innerL * 0.42;
         const minZ = -innerW * 0.38;
         const maxZ = innerW * 0.38;
-        const minY = maxSubH + 0.06;
+        const minY = maxSubH + 0.08;
         const maxY = waterTopY - 0.14;
+        const radius = isBottom ? 0.24 : isShrimp ? 0.16 : isSnail ? 0.14 : 0.22;
+
+        // 蜜蜂角螺專屬：直接吸附在玻璃缸壁上
+        if (isSnail) {
+          const walls: Array<'front' | 'back' | 'left' | 'right'> = ['front', 'right', 'left', 'back'];
+          const startWall = walls[i % walls.length];
+          const halfSpan = startWall === 'front' || startWall === 'back' ? innerL / 2 - 0.2 : innerW / 2 - 0.2;
+          const startU = (Math.random() - 0.5) * halfSpan * 1.4;
+          const startY = minY + 0.18 + Math.random() * Math.max(0.2, (maxY - minY) * 0.55);
+          placeSnailOnWall(mesh, startWall, startU, startY);
+          mainRoot.add(mesh);
+
+          swimmers.push({
+            group: mesh,
+            kind: 'snail',
+            radius,
+            speed: 0.065,
+            phase: Math.random() * Math.PI * 2,
+            baseY: startY,
+            bounds: { minX, maxX, minY: minY + 0.06, maxY: maxY - 0.04, minZ, maxZ },
+            dirX: 0,
+            dirY: 0,
+            dirZ: 0,
+            currentYaw: 0,
+            snailWall: startWall,
+            snailU: startU,
+            snailDu: (Math.random() > 0.5 ? 1 : -1) * 0.85,
+            snailDy: (Math.random() - 0.5) * 0.45,
+          });
+          continue;
+        }
 
         let baseY = maxSubH + waterHeight * 0.5;
         if (isBottom) baseY = maxSubH + 0.14;
         else if (isShrimp) baseY = minY + Math.random() * Math.max(0.15, (maxY - minY) * 0.55);
-        else if (isSnail) baseY = maxSubH + 0.07;
         else if (isTop) baseY = waterTopY - 0.2;
         else baseY = maxSubH + waterHeight * (0.38 + (i % 3) * 0.16);
 
-        const radius = isBottom ? 0.24 : isShrimp ? 0.16 : isSnail ? 0.15 : 0.22;
-
-        // 初始位置盡量避開已放置的其他活體
+        // 初始位置避開其他活體以及所有硬體／硬造景障礙物
         let spawnX = minX + Math.random() * (maxX - minX);
         let spawnZ = minZ + Math.random() * (maxZ - minZ);
-        for (let attempt = 0; attempt < 12; attempt++) {
-          const tooClose = swimmers.some((other) => {
+        for (let attempt = 0; attempt < 24; attempt++) {
+          const hitOther = swimmers.some((other) => {
             const dx = other.group.position.x - spawnX;
             const dy = other.group.position.y - baseY;
             const dz = other.group.position.z - spawnZ;
             return Math.hypot(dx, dy, dz) < radius + other.radius + 0.12;
           });
-          if (!tooClose) break;
+          const hitObs = isInsideObstacle(spawnX, baseY, spawnZ, radius + 0.08);
+          if (!hitOther && !hitObs) break;
           spawnX = minX + Math.random() * (maxX - minX);
           spawnZ = minZ + Math.random() * (maxZ - minZ);
         }
@@ -1134,9 +1225,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         swimmers.push({
           group: mesh,
           tail,
-          kind: isBottom ? 'bottom' : isShrimp ? 'shrimp' : isSnail ? 'snail' : 'fish',
+          kind: isBottom ? 'bottom' : isShrimp ? 'shrimp' : 'fish',
           radius,
-          speed: isSnail ? 0.045 : isShrimp ? 0.42 : isBottom ? 0.28 : 0.38 + Math.random() * 0.2,
+          speed: isShrimp ? 0.42 : isBottom ? 0.28 : 0.38 + Math.random() * 0.2,
           phase: Math.random() * Math.PI * 2,
           baseY,
           bounds: { minX, maxX, minY, maxY, minZ, maxZ },
@@ -1558,42 +1649,114 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
               triggerShrimpTakeoff(b, -nx, -nz);
             }
 
-            // 硬防撞保護：絕對不穿模疊在一起
+            // 硬防撞保護：絕對不穿模疊在一起（角螺保持緊貼玻璃壁，由魚蝦讓開）
             if (dist < minSep) {
-              const push = (minSep - dist) * 0.52;
-              a.group.position.x = THREE.MathUtils.clamp(
-                a.group.position.x + nx * push,
-                a.bounds.minX,
-                a.bounds.maxX
-              );
-              a.group.position.z = THREE.MathUtils.clamp(
-                a.group.position.z + nz * push,
-                a.bounds.minZ,
-                a.bounds.maxZ
-              );
-              b.group.position.x = THREE.MathUtils.clamp(
-                b.group.position.x - nx * push,
-                b.bounds.minX,
-                b.bounds.maxX
-              );
-              b.group.position.z = THREE.MathUtils.clamp(
-                b.group.position.z - nz * push,
-                b.bounds.minZ,
-                b.bounds.maxZ
-              );
-              if (a.kind === 'fish' || a.kind === 'shrimp') {
-                a.group.position.y = THREE.MathUtils.clamp(
-                  a.group.position.y + ny * push * 0.6,
-                  a.bounds.minY,
-                  a.bounds.maxY
+              const push = (minSep - dist) * 0.55;
+              if (a.kind !== 'snail') {
+                const factor = b.kind === 'snail' ? 1.8 : 1.0;
+                a.group.position.x = THREE.MathUtils.clamp(
+                  a.group.position.x + nx * push * factor,
+                  a.bounds.minX,
+                  a.bounds.maxX
                 );
+                a.group.position.z = THREE.MathUtils.clamp(
+                  a.group.position.z + nz * push * factor,
+                  a.bounds.minZ,
+                  a.bounds.maxZ
+                );
+                if (a.kind === 'fish' || a.kind === 'shrimp') {
+                  a.group.position.y = THREE.MathUtils.clamp(
+                    a.group.position.y + ny * push * 0.6,
+                    a.bounds.minY,
+                    a.bounds.maxY
+                  );
+                }
               }
-              if (b.kind === 'fish' || b.kind === 'shrimp') {
-                b.group.position.y = THREE.MathUtils.clamp(
-                  b.group.position.y - ny * push * 0.6,
-                  b.bounds.minY,
-                  b.bounds.maxY
+              if (b.kind !== 'snail') {
+                const factor = a.kind === 'snail' ? 1.8 : 1.0;
+                b.group.position.x = THREE.MathUtils.clamp(
+                  b.group.position.x - nx * push * factor,
+                  b.bounds.minX,
+                  b.bounds.maxX
                 );
+                b.group.position.z = THREE.MathUtils.clamp(
+                  b.group.position.z - nz * push * factor,
+                  b.bounds.minZ,
+                  b.bounds.maxZ
+                );
+                if (b.kind === 'fish' || b.kind === 'shrimp') {
+                  b.group.position.y = THREE.MathUtils.clamp(
+                    b.group.position.y - ny * push * 0.6,
+                    b.bounds.minY,
+                    b.bounds.maxY
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 1.5 硬體設備與非植物造景避障系統（過濾器／水妖精／加溫棒／流木／青龍石／蝦屋皆不可撞穿）
+      const obsCenter = new THREE.Vector3();
+      for (const s of swimmers) {
+        if (s.kind === 'snail') continue;
+        for (const box of solidObstacles) {
+          box.clampPoint(s.group.position, tmpClosest);
+          const dx = s.group.position.x - tmpClosest.x;
+          const dy = s.group.position.y - tmpClosest.y;
+          const dz = s.group.position.z - tmpClosest.z;
+          const dist = Math.hypot(dx, dy, dz);
+          const pad = s.radius + 0.04;
+          const sense = pad + 0.16;
+
+          if (dist < sense) {
+            let nx = 0;
+            let ny = 0;
+            let nz = 0;
+            if (dist > 0.0005) {
+              nx = dx / dist;
+              ny = dy / dist;
+              nz = dz / dist;
+            } else {
+              // 若剛好在包圍盒內，沿離包圍盒中心的方向推出
+              box.getCenter(obsCenter);
+              const cx = s.group.position.x - obsCenter.x;
+              const cy = s.group.position.y - obsCenter.y;
+              const cz = s.group.position.z - obsCenter.z;
+              const cl = Math.hypot(cx, cy, cz) || 1;
+              nx = cx / cl;
+              ny = cy / cl;
+              nz = cz / cl;
+            }
+
+            const steer = ((sense - dist) / sense) * 4.5 * dt;
+            s.dirX += nx * steer;
+            s.dirZ += nz * steer;
+            if (s.kind === 'fish' || s.kind === 'shrimp') {
+              s.dirY += ny * steer * 0.85;
+            }
+
+            // 硬防穿模：推回障礙物外部
+            if (dist < pad) {
+              const push = pad - dist + 0.01;
+              s.group.position.x = THREE.MathUtils.clamp(
+                s.group.position.x + nx * push,
+                s.bounds.minX,
+                s.bounds.maxX
+              );
+              s.group.position.z = THREE.MathUtils.clamp(
+                s.group.position.z + nz * push,
+                s.bounds.minZ,
+                s.bounds.maxZ
+              );
+              if (s.kind === 'fish' || s.kind === 'shrimp') {
+                s.group.position.y = THREE.MathUtils.clamp(
+                  s.group.position.y + ny * push,
+                  s.bounds.minY,
+                  s.bounds.maxY
+                );
+                if (s.kind === 'fish') s.baseY = s.group.position.y;
               }
             }
           }
@@ -1602,6 +1765,71 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
       // 2. 個別活體移動行為更新
       for (const s of swimmers) {
+        if (s.kind === 'snail' && s.snailWall) {
+          // 蜜蜂角螺：緊貼前／後／左／右四面玻璃缸壁緩慢爬行，遇轉角自然換壁
+          const wall = s.snailWall;
+          const halfSpan = wall === 'front' || wall === 'back' ? innerL / 2 - 0.1 : innerW / 2 - 0.1;
+          let u = (s.snailU ?? 0) + (s.snailDu ?? 0.8) * s.speed * dt;
+          let y = s.baseY + (s.snailDy ?? 0.2) * s.speed * dt;
+
+          // 上下邊界反彈（底砂上方至水面下）
+          if (y > s.bounds.maxY || y < s.bounds.minY) {
+            s.snailDy = -(s.snailDy ?? 0.2);
+            y = THREE.MathUtils.clamp(y, s.bounds.minY, s.bounds.maxY);
+          }
+
+          // 爬到玻璃轉角時順著換到相鄰玻璃壁
+          let nextWall = wall;
+          if (u > halfSpan) {
+            if (wall === 'front') {
+              nextWall = 'right';
+              u = innerW / 2 - 0.12;
+              s.snailDu = -Math.abs(s.snailDu ?? 0.8);
+            } else if (wall === 'right') {
+              nextWall = 'front';
+              u = innerL / 2 - 0.12;
+              s.snailDu = -Math.abs(s.snailDu ?? 0.8);
+            } else if (wall === 'back') {
+              nextWall = 'right';
+              u = -innerW / 2 + 0.12;
+              s.snailDu = Math.abs(s.snailDu ?? 0.8);
+            } else {
+              nextWall = 'front';
+              u = -innerL / 2 + 0.12;
+              s.snailDu = Math.abs(s.snailDu ?? 0.8);
+            }
+          } else if (u < -halfSpan) {
+            if (wall === 'front') {
+              nextWall = 'left';
+              u = innerW / 2 - 0.12;
+              s.snailDu = -Math.abs(s.snailDu ?? 0.8);
+            } else if (wall === 'left') {
+              nextWall = 'back';
+              u = -innerL / 2 + 0.12;
+              s.snailDu = Math.abs(s.snailDu ?? 0.8);
+            } else if (wall === 'back') {
+              nextWall = 'left';
+              u = -innerW / 2 + 0.12;
+              s.snailDu = Math.abs(s.snailDu ?? 0.8);
+            } else {
+              nextWall = 'back';
+              u = innerL / 2 - 0.12;
+              s.snailDu = -Math.abs(s.snailDu ?? 0.8);
+            }
+          }
+
+          // 若爬行方向碰到貼壁硬體（如外掛入水管／水妖精／加溫棒），反向繞走
+          s.snailWall = nextWall;
+          s.snailU = u;
+          s.baseY = y;
+          placeSnailOnWall(s.group, nextWall, u, y);
+          if (isInsideObstacle(s.group.position.x, s.group.position.y, s.group.position.z, s.radius + 0.04)) {
+            s.snailDu = -(s.snailDu ?? 0.8);
+            s.snailDy = -(s.snailDy ?? 0.25);
+          }
+          continue;
+        }
+
         if (s.kind === 'shrimp') {
           // 米蝦「直升機式」三維停頓與飛行
           s.shrimpTimer = (s.shrimpTimer ?? 2) - dt;
@@ -1609,18 +1837,22 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
             // 停留覓食：微幅呼吸抖動、姿態平穩
             s.group.rotation.z = THREE.MathUtils.lerp(s.group.rotation.z, 0, Math.min(1, dt * 6));
             if (s.shrimpTimer <= 0) {
-              // 切換為直升機起飛，挑選魚缸內任意 3D 位置（包含高低與前後左右）
+              // 切換為直升機起飛，挑選魚缸內避開硬體與硬造景的任意 3D 位置
               s.shrimpState = 'flying';
               s.shrimpTimer = 3.5;
-              const landOnBottom = Math.random() < 0.55;
-              const targetY = landOnBottom
-                ? s.bounds.minY + Math.random() * 0.08
-                : s.bounds.minY + Math.random() * Math.max(0.2, s.bounds.maxY - s.bounds.minY);
-              s.shrimpTarget = new THREE.Vector3(
-                s.bounds.minX + Math.random() * (s.bounds.maxX - s.bounds.minX),
-                targetY,
-                s.bounds.minZ + Math.random() * (s.bounds.maxZ - s.bounds.minZ)
-              );
+              let tx = s.group.position.x;
+              let ty = s.group.position.y;
+              let tz = s.group.position.z;
+              for (let attempt = 0; attempt < 15; attempt++) {
+                const landOnBottom = Math.random() < 0.55;
+                ty = landOnBottom
+                  ? s.bounds.minY + Math.random() * 0.08
+                  : s.bounds.minY + Math.random() * Math.max(0.2, s.bounds.maxY - s.bounds.minY);
+                tx = s.bounds.minX + Math.random() * (s.bounds.maxX - s.bounds.minX);
+                tz = s.bounds.minZ + Math.random() * (s.bounds.maxZ - s.bounds.minZ);
+                if (!isInsideObstacle(tx, ty, tz, s.radius + 0.08)) break;
+              }
+              s.shrimpTarget = new THREE.Vector3(tx, ty, tz);
             }
           } else {
             // 直升機三維飛行：斜向升降＋懸停轉向
