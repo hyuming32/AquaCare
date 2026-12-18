@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   Box,
   Camera,
   Clock,
+  Columns2,
   Cpu,
   Download,
   Droplets,
@@ -43,7 +45,7 @@ import {
   formatCurrency,
   formatLightingSummary,
 } from './utils/calculations';
-import { Aquarium3DViewer } from './components/Aquarium3DViewer';
+import { Aquarium3DViewer, type CompanionTankScene } from './components/Aquarium3DViewer';
 import { SceneLayoutControls } from './components/SceneLayoutControls';
 import { SubstrateGridEditor } from './components/SubstrateGridEditor';
 import { QuickLogModal } from './components/QuickLogModal';
@@ -61,6 +63,8 @@ export default function App() {
   const [activeTankId, setActiveTankId] = useState<string>('');
   const [stageMode, setStageMode] = useState<StageMode>('3d');
   const [activeTab, setActiveTab] = useState<MainTab>('timeline');
+  const [showDualTanks, setShowDualTanks] = useState<boolean>(true);
+  const [companionSide, setCompanionSide] = useState<'left' | 'right'>('left');
 
   const [quickLogType, setQuickLogType] = useState<LogType | null>(null);
   const [editingTank, setEditingTank] = useState<TankProject | 'new' | null>(null);
@@ -126,6 +130,20 @@ export default function App() {
         : [],
     [db, currentTank]
   );
+
+  // 雙缸並排設定：找出另一缸作為旁缸（預設副缸在左、主缸在右）
+  const companionScene = useMemo<CompanionTankScene | null>(() => {
+    if (!db || !currentTank || !showDualTanks || db.tanks.length < 2) return null;
+    const otherTank = db.tanks.find((t) => t.id !== currentTank.id);
+    if (!otherTank) return null;
+    return {
+      tank: otherTank,
+      equipment: db.equipment.filter((e) => e.tankId === otherTank.id),
+      plants: db.plants.filter((p) => p.tankId === otherTank.id),
+      livestock: db.livestock.filter((l) => l.tankId === otherTank.id),
+      side: companionSide,
+    };
+  }, [db, currentTank, showDualTanks, companionSide]);
 
   if (!db || !currentTank) {
     return (
@@ -369,44 +387,76 @@ export default function App() {
               </p>
             </div>
 
-            {/* 視圖切換按鈕 */}
-            <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900/90 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setStageMode('3d')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                  stageMode === '3d'
-                    ? 'bg-cyan-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Box className="h-3.5 w-3.5" />
-                3D 立體缸
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode('top_grid')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                  stageMode === 'top_grid'
-                    ? 'bg-cyan-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <Grid className="h-3.5 w-3.5" />
-                底砂上視圖
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageMode('photo')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                  stageMode === 'photo'
-                    ? 'bg-cyan-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                <ImageIcon className="h-3.5 w-3.5" />
-                最新實拍 ({tankPhotos.length})
-              </button>
+            {/* 視圖切換按鈕與雙缸並排控制 */}
+            <div className="flex flex-wrap items-center gap-2">
+              {stageMode === '3d' && db.tanks.length >= 2 && (
+                <div className="inline-flex items-center gap-1 rounded-xl border border-indigo-500/30 bg-slate-900/90 p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setShowDualTanks((v) => !v)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition ${
+                      showDualTanks
+                        ? 'bg-indigo-500 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Columns2 className="h-3.5 w-3.5" />
+                    {showDualTanks ? '雙缸並排中' : '顯示雙缸'}
+                  </button>
+                  {showDualTanks && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCompanionSide((s) => (s === 'left' ? 'right' : 'left'))
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-indigo-200 hover:bg-indigo-500/25 transition"
+                      title="切換旁缸擺放於左側或右側"
+                    >
+                      <ArrowLeftRight className="h-3.5 w-3.5" />
+                      {companionSide === 'left' ? '旁缸在左' : '旁缸在右'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900/90 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setStageMode('3d')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    stageMode === '3d'
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Box className="h-3.5 w-3.5" />
+                  3D 立體缸
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStageMode('top_grid')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    stageMode === 'top_grid'
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Grid className="h-3.5 w-3.5" />
+                  底砂上視圖
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStageMode('photo')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                    stageMode === 'photo'
+                      ? 'bg-cyan-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  最新實拍 ({tankPhotos.length})
+                </button>
+              </div>
             </div>
           </div>
 
@@ -417,6 +467,7 @@ export default function App() {
                 equipment={tankEquipment}
                 plants={tankPlants}
                 livestock={tankLivestock}
+                companion={companionScene}
                 onUpdatePlantLayout={(plantId, patch) => {
                   commitDb((prev) => ({
                     ...prev,

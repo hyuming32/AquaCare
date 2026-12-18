@@ -24,11 +24,20 @@ import type {
 } from '../types/aquarium';
 import { SUBSTRATE_META, calculateTankVolumes } from '../utils/calculations';
 
+export interface CompanionTankScene {
+  tank: TankProject;
+  equipment: EquipmentItem[];
+  plants: PlantItem[];
+  livestock: LivestockItem[];
+  side: 'left' | 'right'; // 旁缸放在目前主控魚缸的左側或右側
+}
+
 interface Aquarium3DViewerProps {
   tank: TankProject;
   equipment: EquipmentItem[];
   plants: PlantItem[];
   livestock: LivestockItem[];
+  companion?: CompanionTankScene | null;
   previewWaterDropCm?: number;
   compact?: boolean;
   onUpdatePlantLayout?: (id: string, patch: Partial<PlantItem>) => void;
@@ -648,6 +657,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
   equipment,
   plants,
   livestock,
+  companion = null,
   previewWaterDropCm = 0,
   compact = false,
   onUpdatePlantLayout,
@@ -746,25 +756,57 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const innerL = L - 0.06;
     const innerW = W - 0.06;
 
-    const maxDim = Math.max(L, W, H);
-    camera.position.set(maxDim * 0.42, maxDim * 0.58, maxDim * 1.46);
-    controls.target.set(0, H * 0.44, 0);
+    // 雙缸並排座標計算（主缸與旁缸共用同一張桌面）
+    const compL = companion ? Math.max(1.2, companion.tank.lengthCm * S) : 0;
+    const compW = companion ? Math.max(0.8, companion.tank.widthCm * S) : 0;
+    const compH = companion ? Math.max(1.0, companion.tank.heightCm * S) : 0;
+    const tankGap = 0.36; // 兩缸間距約 3.6 cm
+    const totalL = companion ? L + tankGap + compL : L;
+    const maxW = companion ? Math.max(W, compW) : W;
+    const maxH = companion ? Math.max(H, compH) : H;
+
+    let mainOffsetX = 0;
+    let compOffsetX = 0;
+    if (companion) {
+      if (companion.side === 'left') {
+        // 副缸在左、主缸在右
+        compOffsetX = -totalL / 2 + compL / 2;
+        mainOffsetX = totalL / 2 - L / 2;
+      } else {
+        // 主缸在左、副缸在右
+        mainOffsetX = -totalL / 2 + L / 2;
+        compOffsetX = totalL / 2 - compL / 2;
+      }
+    }
+
+    const fitDim = Math.max(totalL * (companion ? 0.92 : 1.08), maxW, maxH * 1.45);
+    camera.position.set(
+      companion ? fitDim * 0.18 : fitDim * 0.38,
+      maxH * 0.92 + fitDim * 0.16,
+      fitDim * 1.42
+    );
+    controls.target.set(0, maxH * 0.46, 0);
     controls.update();
 
-    // 木紋桌面與防滑墊
+    // 共用木紋桌面
     const table = new THREE.Mesh(
-      new THREE.BoxGeometry(L + 1.5, 0.14, W + 1.2),
+      new THREE.BoxGeometry(totalL + 1.8, 0.14, maxW + 1.2),
       new THREE.MeshStandardMaterial({ color: '#3b2e24', roughness: 0.85 })
     );
     table.position.set(0, -0.09, 0);
     scene.add(table);
+
+    // 主控魚缸容器（所有主缸內部元素放入此群組並水平偏移至 mainOffsetX）
+    const mainRoot = new THREE.Group();
+    mainRoot.position.set(mainOffsetX, 0, 0);
+    scene.add(mainRoot);
 
     const matMesh = new THREE.Mesh(
       new THREE.BoxGeometry(L + 0.04, 0.03, W + 0.04),
       new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.95 })
     );
     matMesh.position.set(0, -0.005, 0);
-    scene.add(matMesh);
+    mainRoot.add(matMesh);
 
     // 魚缸黑色背卡（提升水草與魚隻對比質感）
     const backCard = new THREE.Mesh(
@@ -772,7 +814,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshStandardMaterial({ color: '#09131f', roughness: 0.95 })
     );
     backCard.position.set(0, H / 2, -W / 2 - 0.006);
-    scene.add(backCard);
+    mainRoot.add(backCard);
 
     // 上方 LED 跨燈架
     const lampBar = new THREE.Mesh(
@@ -780,7 +822,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.5, metalness: 0.4 })
     );
     lampBar.position.set(0, H + 0.12, 0);
-    scene.add(lampBar);
+    mainRoot.add(lampBar);
 
     const lampGlow = new THREE.Mesh(
       new THREE.PlaneGeometry(L * 0.9, 0.22),
@@ -788,7 +830,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     );
     lampGlow.rotation.x = Math.PI / 2;
     lampGlow.position.set(0, H + 0.075, 0);
-    scene.add(lampGlow);
+    mainRoot.add(lampGlow);
 
     // 玻璃缸體（直角 / 前方圓弧彎角）
     const glassMat = new THREE.MeshPhysicalMaterial({
@@ -807,14 +849,14 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         : new THREE.BoxGeometry(L, H, W);
     const glassMesh = new THREE.Mesh(tankGeo, glassMat);
     glassMesh.position.set(0, H / 2, 0);
-    scene.add(glassMesh);
+    mainRoot.add(glassMesh);
 
     const edgeLines = new THREE.LineSegments(
       new THREE.EdgesGeometry(tankGeo, 20),
       new THREE.LineBasicMaterial({ color: '#7dd3fc', transparent: true, opacity: 0.6 })
     );
     edgeLines.position.copy(glassMesh.position);
-    scene.add(edgeLines);
+    mainRoot.add(edgeLines);
 
     // 分區底砂
     const texturesToDispose: THREE.Texture[] = [];
@@ -883,7 +925,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           getSubMat(cell.type)
         );
         subMesh.position.set(posX, subH / 2 + 0.01, posZ);
-        scene.add(subMesh);
+        mainRoot.add(subMesh);
         c += span;
       }
     }
@@ -901,7 +943,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     );
     causticsPlane.rotation.x = -Math.PI / 2;
     causticsPlane.position.set(0, maxSubH + 0.02, 0);
-    scene.add(causticsPlane);
+    mainRoot.add(causticsPlane);
 
     // 水體與水面
     const marginUnits = (tank.waterMarginCm ?? 2) * S;
@@ -920,7 +962,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       })
     );
     waterBody.position.set(0, maxSubH + waterHeight / 2, 0);
-    scene.add(waterBody);
+    mainRoot.add(waterBody);
 
     const waterSurface = new THREE.Mesh(
       new THREE.PlaneGeometry(innerL - 0.01, innerW - 0.01),
@@ -934,7 +976,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     );
     waterSurface.rotation.x = -Math.PI / 2;
     waterSurface.position.set(0, waterTopY, 0);
-    scene.add(waterSurface);
+    mainRoot.add(waterSurface);
 
     // 選取發光光環
     const selectionRing = new THREE.Mesh(
@@ -948,7 +990,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     );
     selectionRing.rotation.x = -Math.PI / 2;
     selectionRing.visible = false;
-    scene.add(selectionRing);
+    mainRoot.add(selectionRing);
 
     // 可互動拖曳物件清單
     const interactiveHandles: InteractiveHandle[] = [];
@@ -996,7 +1038,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
       eqMesh.userData.interactiveId = eq.id;
       eqMesh.userData.interactiveKind = 'equipment';
-      scene.add(eqMesh);
+      mainRoot.add(eqMesh);
 
       interactiveHandles.push({
         kind: 'equipment',
@@ -1025,7 +1067,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       mesh.position.set(px, py, pz);
       mesh.userData.interactiveId = plant.id;
       mesh.userData.interactiveKind = 'plant';
-      scene.add(mesh);
+      mainRoot.add(mesh);
 
       if (swayable) {
         swayObjects.push({ group: mesh, baseRotZ: mesh.rotation.z, phase: Math.random() * 6 });
@@ -1085,7 +1127,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
 
         mesh.position.set(spawnX, baseY, spawnZ);
-        scene.add(mesh);
+        mainRoot.add(mesh);
 
         const dirX = (Math.random() > 0.5 ? 1 : -1) * (0.6 + Math.random() * 0.4);
         const dirZ = (Math.random() - 0.5) * 0.6;
@@ -1132,9 +1174,142 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
             origin.y + Math.random() * Math.max(0.2, waterTopY - origin.y),
             origin.z + (Math.random() - 0.5) * 0.08
           );
-          scene.add(b);
+          mainRoot.add(b);
           bubbles.push({ mesh: b, origin });
         }
+      }
+    }
+
+    // 雙缸並排：建立旁缸（如副缸在左、主缸在右）
+    if (companion) {
+      const cTank = companion.tank;
+      const cInnerL = compL - 0.06;
+      const cInnerW = compW - 0.06;
+      const compRoot = new THREE.Group();
+      // 前緣與主缸齊平，貼近真實桌面並排效果
+      compRoot.position.set(compOffsetX, 0, (W - compW) / 2);
+      scene.add(compRoot);
+
+      const cMat = new THREE.Mesh(
+        new THREE.BoxGeometry(compL + 0.04, 0.03, compW + 0.04),
+        new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.95 })
+      );
+      cMat.position.set(0, -0.005, 0);
+      compRoot.add(cMat);
+
+      const cBack = new THREE.Mesh(
+        new THREE.PlaneGeometry(compL - 0.02, compH - 0.02),
+        new THREE.MeshStandardMaterial({ color: '#09131f', roughness: 0.95 })
+      );
+      cBack.position.set(0, compH / 2, -compW / 2 - 0.006);
+      compRoot.add(cBack);
+
+      const cGeo =
+        cTank.shape === 'curved'
+          ? createCurvedTankGeometry(compL, compH, compW, Math.min(compL, compW) * 0.16)
+          : new THREE.BoxGeometry(compL, compH, compW);
+      const cGlass = new THREE.Mesh(cGeo, glassMat);
+      cGlass.position.set(0, compH / 2, 0);
+      compRoot.add(cGlass);
+
+      const cEdges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(cGeo, 20),
+        new THREE.LineBasicMaterial({ color: '#7dd3fc', transparent: true, opacity: 0.55 })
+      );
+      cEdges.position.copy(cGlass.position);
+      compRoot.add(cEdges);
+
+      // 旁缸底砂
+      const cCols = cTank.substrateGridCols || 12;
+      const cRows = cTank.substrateGridRows || 8;
+      const cCellW = cInnerL / cCols;
+      const cCellD = cInnerW / cRows;
+      let cMaxSubH = 0.02;
+      for (const z of cTank.substrates) {
+        if (z.type === 'bare' || z.depthCm <= 0) continue;
+        const subH = Math.max(0.05, Math.min(compH * 0.45, z.depthCm * S));
+        cMaxSubH = Math.max(cMaxSubH, subH);
+        const segL = cCellW * (z.colSpan ?? cCols);
+        const segD = cCellD * (z.rowSpan ?? cRows);
+        const px = -cInnerL / 2 + cCellW * (z.col ?? 0) + segL / 2;
+        const pz = -cInnerW / 2 + cCellD * (z.row ?? 0) + segD / 2;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(segL, subH, segD), getSubMat(z.type));
+        m.position.set(px, subH / 2 + 0.01, pz);
+        compRoot.add(m);
+      }
+
+      const cWaterTopY = Math.max(cMaxSubH + 0.15, compH - (cTank.waterMarginCm ?? 2) * S);
+      const cWaterH = Math.max(0.1, cWaterTopY - cMaxSubH);
+
+      const cWater = new THREE.Mesh(
+        new THREE.BoxGeometry(cInnerL - 0.01, cWaterH, cInnerW - 0.01),
+        new THREE.MeshPhysicalMaterial({
+          color: '#0ea5e9',
+          transparent: true,
+          opacity: 0.11,
+          roughness: 0.15,
+          depthWrite: false,
+        })
+      );
+      cWater.position.set(0, cMaxSubH + cWaterH / 2, 0);
+      compRoot.add(cWater);
+
+      const cSurface = new THREE.Mesh(
+        new THREE.PlaneGeometry(cInnerL - 0.01, cInnerW - 0.01),
+        new THREE.MeshPhysicalMaterial({
+          color: '#7dd3fc',
+          transparent: true,
+          opacity: 0.28,
+          roughness: 0.08,
+          side: THREE.DoubleSide,
+        })
+      );
+      cSurface.rotation.x = -Math.PI / 2;
+      cSurface.position.set(0, cWaterTopY, 0);
+      compRoot.add(cSurface);
+
+      // 旁缸設備（外掛過濾、加溫棒、水妖精）
+      for (const eq of companion.equipment) {
+        const p = eq.placement;
+        if (!p || !p.showIn3D || p.visualType === 'none') continue;
+        // 避免旁缸外掛往主缸內側突出撞缸，自動偏外側或後側
+        let sideHint: 'left' | 'right' | 'back' =
+          p.positionX > 0.78 ? 'right' : p.positionX < 0.22 ? 'left' : 'back';
+        if (companion.side === 'left' && sideHint === 'right') sideHint = 'back';
+        if (companion.side === 'right' && sideHint === 'left') sideHint = 'back';
+
+        const { group: eqMesh } = buildEquipmentMesh(eq, compH, cWaterTopY, cMaxSubH, sideHint);
+        eqMesh.scale.setScalar(p.scale ?? 0.9);
+        const px = -cInnerL / 2 + 0.16 + p.positionX * (cInnerL - 0.32);
+        const pz = -cInnerW / 2 + 0.16 + p.positionZ * (cInnerW - 0.32);
+        if (p.visualType === 'heater') {
+          eqMesh.position.set(
+            px,
+            cMaxSubH + 0.18 + (p.positionY ?? 0.45) * Math.max(0.25, cWaterH - 0.35),
+            pz
+          );
+        } else if (p.visualType === 'hob_filter') {
+          const cx =
+            sideHint === 'right' ? cInnerL / 2 - 0.16 : sideHint === 'left' ? -cInnerL / 2 + 0.16 : px;
+          const cz = sideHint === 'back' ? -cInnerW / 2 + 0.16 : pz;
+          eqMesh.position.set(cx, 0, cz);
+        } else {
+          eqMesh.position.set(px, cMaxSubH, pz);
+        }
+        compRoot.add(eqMesh);
+      }
+
+      // 旁缸水草與造景
+      for (const pl of companion.plants) {
+        const { group: pm, swayable } = buildOrganicPlantMesh(pl, compH, woodTex);
+        pm.scale.setScalar(pl.scale ?? 0.9);
+        pm.rotation.y = ((pl.rotationDeg ?? 0) * Math.PI) / 180;
+        const px = -cInnerL / 2 + 0.2 + pl.positionX * (cInnerL - 0.4);
+        const pz = -cInnerW / 2 + 0.16 + (pl.positionZ ?? 0.5) * (cInnerW - 0.32);
+        const py = pl.zone === 'floating' ? cWaterTopY - 0.05 : cMaxSubH;
+        pm.position.set(px, py, pz);
+        compRoot.add(pm);
+        if (swayable) swayObjects.push({ group: pm, baseRotZ: pm.rotation.z, phase: Math.random() * 6 });
       }
     }
 
@@ -1185,20 +1360,15 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       controls.enabled = false;
       renderer.domElement.style.cursor = 'grabbing';
 
+      const worldPos = handle.group.position.clone().add(mainRoot.position);
       if (handle.dragMode === 'xy') {
-        dragPlane.setFromNormalAndCoplanarPoint(
-          new THREE.Vector3(0, 0, 1),
-          handle.group.position
-        );
+        dragPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 0, 1), worldPos);
       } else {
-        dragPlane.setFromNormalAndCoplanarPoint(
-          new THREE.Vector3(0, 1, 0),
-          handle.group.position
-        );
+        dragPlane.setFromNormalAndCoplanarPoint(new THREE.Vector3(0, 1, 0), worldPos);
       }
 
       if (raycaster.ray.intersectPlane(dragPlane, hitPoint)) {
-        dragOffset.copy(handle.group.position).sub(hitPoint);
+        dragOffset.copy(worldPos).sub(hitPoint);
       }
     };
 
@@ -1210,19 +1380,19 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       if (draggingHandle) {
         if (raycaster.ray.intersectPlane(dragPlane, hitPoint)) {
           movedDuringDrag = true;
-          const target = hitPoint.add(dragOffset);
+          const localTarget = hitPoint.add(dragOffset).sub(mainRoot.position);
           const minX = -innerL / 2 + 0.16;
           const maxX = innerL / 2 - 0.16;
           const minZ = -innerW / 2 + 0.16;
           const maxZ = innerW / 2 - 0.16;
 
-          draggingHandle.group.position.x = THREE.MathUtils.clamp(target.x, minX, maxX);
+          draggingHandle.group.position.x = THREE.MathUtils.clamp(localTarget.x, minX, maxX);
           if (draggingHandle.dragMode === 'xy') {
             const minY = maxSubH + 0.2;
             const maxY = waterTopY - 0.18;
-            draggingHandle.group.position.y = THREE.MathUtils.clamp(target.y, minY, maxY);
+            draggingHandle.group.position.y = THREE.MathUtils.clamp(localTarget.y, minY, maxY);
           } else {
-            draggingHandle.group.position.z = THREE.MathUtils.clamp(target.z, minZ, maxZ);
+            draggingHandle.group.position.z = THREE.MathUtils.clamp(localTarget.z, minZ, maxZ);
           }
         }
         return;
@@ -1578,20 +1748,28 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       texturesToDispose.forEach((t) => t.dispose());
       renderer.dispose();
     };
-  }, [tank, equipment, plants, livestock, previewWaterDropCm]);
+  }, [tank, equipment, plants, livestock, companion, previewWaterDropCm]);
 
   const setPresetView = (mode: 'front' | 'angle' | 'top') => {
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
-    const maxDim = Math.max(tank.lengthCm, tank.widthCm, tank.heightCm) * 0.1;
-    const centerY = tank.heightCm * 0.044;
+    const totalLen = companion
+      ? (tank.lengthCm + companion.tank.lengthCm) * 0.1 + 0.36
+      : tank.lengthCm * 0.1;
+    const maxH = Math.max(tank.heightCm, companion?.tank.heightCm || 0) * 0.1;
+    const fitDim = Math.max(totalLen * (companion ? 0.92 : 1.08), maxH * 1.45);
+    const centerY = maxH * 0.46;
     if (mode === 'front') {
-      cam.position.set(0, centerY + 0.18, maxDim * 1.52);
+      cam.position.set(0, centerY + 0.16, fitDim * 1.48);
     } else if (mode === 'top') {
-      cam.position.set(0, maxDim * 1.68, 0.35);
+      cam.position.set(0, fitDim * 1.65, 0.35);
     } else {
-      cam.position.set(maxDim * 0.42, maxDim * 0.58, maxDim * 1.46);
+      cam.position.set(
+        companion ? fitDim * 0.18 : fitDim * 0.38,
+        maxH * 0.92 + fitDim * 0.16,
+        fitDim * 1.42
+      );
     }
     ctrl.target.set(0, centerY, 0);
     ctrl.update();
@@ -1622,7 +1800,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       <div className="relative w-full overflow-hidden rounded-2xl border border-cyan-500/25 bg-slate-950 shadow-2xl">
         <div
           ref={containerRef}
-          className={`w-full ${compact ? 'h-60' : 'h-80 sm:h-[420px]'}`}
+          className={`w-full ${compact ? 'h-72' : 'h-[384px] sm:h-[504px]'}`}
         />
 
         {/* 左上角尺寸與淨水量浮標 */}
@@ -1633,6 +1811,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           <span className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-xs font-medium text-emerald-300 backdrop-blur border border-emerald-400/20">
             淨水量約 {volumes.netLiters} L
           </span>
+          {companion && (
+            <span className="rounded-lg bg-indigo-500/25 px-2.5 py-1 text-xs font-medium text-indigo-200 backdrop-blur border border-indigo-400/35">
+              雙缸並排：{companion.side === 'left' ? `左「${companion.tank.name.split('—')[0].trim()}」｜右「${tank.name.split('—')[0].trim()}」` : `左「${tank.name.split('—')[0].trim()}」｜右「${companion.tank.name.split('—')[0].trim()}」`}
+            </span>
+          )}
         </div>
 
         {/* 右上角：自由造景模式 vs 觀賞模式切換 */}
