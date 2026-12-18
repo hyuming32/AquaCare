@@ -41,13 +41,19 @@ interface AnimatedSwimmer {
   group: THREE.Group;
   tail?: THREE.Object3D;
   kind: 'fish' | 'bottom' | 'shrimp' | 'snail';
+  radius: number; // 碰撞避讓安全半徑
   speed: number;
   phase: number;
   baseY: number;
-  bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  bounds: { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number };
   dirX: number;
+  dirY: number;
   dirZ: number;
   currentYaw: number;
+  // 米蝦專屬「直升機」狀態機：停頓 ↔ 3D 任意角度飛行
+  shrimpState?: 'resting' | 'flying';
+  shrimpTimer?: number;
+  shrimpTarget?: THREE.Vector3;
 }
 
 interface InteractiveHandle {
@@ -429,9 +435,30 @@ function buildLivestockMesh(item: LivestockItem): { group: THREE.Group; tail?: T
   }
 
   if (item.category === 'shrimp') {
-    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.032, 0.09, 4, 6), bodyMat);
-    body.rotation.z = Math.PI / 2;
-    g.add(body);
+    // 細緻米蝦造型：微拱蝦身＋尾扇＋兩根細長前觸鬚
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 6), bodyMat);
+    head.scale.set(1.4, 0.9, 0.85);
+    head.position.set(0.04, 0.008, 0);
+    g.add(head);
+
+    const mid = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 6), bodyMat);
+    mid.scale.set(1.3, 0.85, 0.8);
+    mid.position.set(-0.015, 0.012, 0);
+    g.add(mid);
+
+    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.075, 5), bodyMat);
+    tail.rotation.z = -Math.PI / 2 - 0.25;
+    tail.position.set(-0.075, -0.002, 0);
+    g.add(tail);
+
+    const antMat = new THREE.MeshBasicMaterial({ color: '#f8fafc', transparent: true, opacity: 0.7 });
+    for (const side of [-1, 1]) {
+      const ant = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.002, 0.11, 4), antMat);
+      ant.rotation.z = Math.PI / 2 - 0.25;
+      ant.rotation.y = side * 0.35;
+      ant.position.set(0.11, 0.015, side * 0.022);
+      g.add(ant);
+    }
     return { group: g };
   }
 
@@ -1014,7 +1041,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       });
     }
 
-    // 擺放活體與建立平滑游動動畫
+    // 擺放活體與建立平滑游動＋避撞動畫
     const swimmers: AnimatedSwimmer[] = [];
     const activeLivestock = livestock.filter((l) => l.status !== 'deceased' && l.count > 0);
     for (const item of activeLivestock) {
@@ -1030,19 +1057,34 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         const maxX = innerL * 0.42;
         const minZ = -innerW * 0.38;
         const maxZ = innerW * 0.38;
+        const minY = maxSubH + 0.06;
+        const maxY = waterTopY - 0.14;
 
         let baseY = maxSubH + waterHeight * 0.5;
         if (isBottom) baseY = maxSubH + 0.14;
-        else if (isShrimp) baseY = maxSubH + 0.06;
+        else if (isShrimp) baseY = minY + Math.random() * Math.max(0.15, (maxY - minY) * 0.55);
         else if (isSnail) baseY = maxSubH + 0.07;
-        else if (isTop) baseY = waterTopY - 0.22;
+        else if (isTop) baseY = waterTopY - 0.2;
         else baseY = maxSubH + waterHeight * (0.38 + (i % 3) * 0.16);
 
-        mesh.position.set(
-          minX + Math.random() * (maxX - minX),
-          baseY,
-          minZ + Math.random() * (maxZ - minZ)
-        );
+        const radius = isBottom ? 0.24 : isShrimp ? 0.16 : isSnail ? 0.15 : 0.22;
+
+        // 初始位置盡量避開已放置的其他活體
+        let spawnX = minX + Math.random() * (maxX - minX);
+        let spawnZ = minZ + Math.random() * (maxZ - minZ);
+        for (let attempt = 0; attempt < 12; attempt++) {
+          const tooClose = swimmers.some((other) => {
+            const dx = other.group.position.x - spawnX;
+            const dy = other.group.position.y - baseY;
+            const dz = other.group.position.z - spawnZ;
+            return Math.hypot(dx, dy, dz) < radius + other.radius + 0.12;
+          });
+          if (!tooClose) break;
+          spawnX = minX + Math.random() * (maxX - minX);
+          spawnZ = minZ + Math.random() * (maxZ - minZ);
+        }
+
+        mesh.position.set(spawnX, baseY, spawnZ);
         scene.add(mesh);
 
         const dirX = (Math.random() > 0.5 ? 1 : -1) * (0.6 + Math.random() * 0.4);
@@ -1051,13 +1093,24 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           group: mesh,
           tail,
           kind: isBottom ? 'bottom' : isShrimp ? 'shrimp' : isSnail ? 'snail' : 'fish',
-          speed: isSnail ? 0.05 : isShrimp ? 0.16 : isBottom ? 0.28 : 0.38 + Math.random() * 0.22,
+          radius,
+          speed: isSnail ? 0.045 : isShrimp ? 0.42 : isBottom ? 0.28 : 0.38 + Math.random() * 0.2,
           phase: Math.random() * Math.PI * 2,
           baseY,
-          bounds: { minX, maxX, minZ, maxZ },
+          bounds: { minX, maxX, minY, maxY, minZ, maxZ },
           dirX,
+          dirY: 0,
           dirZ,
           currentYaw: Math.atan2(-dirZ, dirX),
+          shrimpState: isShrimp ? (Math.random() > 0.4 ? 'resting' : 'flying') : undefined,
+          shrimpTimer: isShrimp ? 1.2 + Math.random() * 3.5 : undefined,
+          shrimpTarget: isShrimp
+            ? new THREE.Vector3(
+                minX + Math.random() * (maxX - minX),
+                minY + Math.random() * Math.max(0.2, maxY - minY),
+                minZ + Math.random() * (maxZ - minZ)
+              )
+            : undefined,
         });
       }
     }
@@ -1277,8 +1330,191 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
       }
 
-      // 活體平滑轉向＋擺尾游動
+      // 1. 全活體 3D 避撞分離系統（魚、鼠魚、蝦、螺互不相撞）
+      for (let i = 0; i < swimmers.length; i++) {
+        const a = swimmers[i];
+        for (let j = i + 1; j < swimmers.length; j++) {
+          const b = swimmers[j];
+          const dx = a.group.position.x - b.group.position.x;
+          const dy = a.group.position.y - b.group.position.y;
+          const dz = a.group.position.z - b.group.position.z;
+          const dist = Math.hypot(dx, dy, dz) || 0.001;
+          const minSep = a.radius + b.radius;
+          const senseRange = minSep * 1.65;
+
+          if (dist < senseRange) {
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const nz = dz / dist;
+            const strength = ((senseRange - dist) / senseRange) * 2.6 * dt;
+
+            // 平滑轉向避讓
+            if (a.kind !== 'shrimp' || a.shrimpState === 'flying') {
+              a.dirX += nx * strength;
+              a.dirZ += nz * strength;
+              if (a.kind === 'fish') a.dirY += ny * strength * 0.6;
+            }
+            if (b.kind !== 'shrimp' || b.shrimpState === 'flying') {
+              b.dirX -= nx * strength;
+              b.dirZ -= nz * strength;
+              if (b.kind === 'fish') b.dirY -= ny * strength * 0.6;
+            }
+
+            // 正在停頓的米蝦若遇魚或鼠魚靠近，立即像直升機般受驚起飛閃避
+            const triggerShrimpTakeoff = (shrimp: AnimatedSwimmer, awayX: number, awayZ: number) => {
+              if (shrimp.kind !== 'shrimp' || shrimp.shrimpState !== 'resting') return;
+              shrimp.shrimpState = 'flying';
+              shrimp.shrimpTimer = 2.0;
+              shrimp.shrimpTarget = new THREE.Vector3(
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.x + awayX * 0.65 + (Math.random() - 0.5) * 0.4,
+                  shrimp.bounds.minX,
+                  shrimp.bounds.maxX
+                ),
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.y + 0.25 + Math.random() * 0.45,
+                  shrimp.bounds.minY,
+                  shrimp.bounds.maxY
+                ),
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.z + awayZ * 0.65 + (Math.random() - 0.5) * 0.4,
+                  shrimp.bounds.minZ,
+                  shrimp.bounds.maxZ
+                )
+              );
+            };
+            if (dist < minSep * 1.25) {
+              triggerShrimpTakeoff(a, nx, nz);
+              triggerShrimpTakeoff(b, -nx, -nz);
+            }
+
+            // 硬防撞保護：絕對不穿模疊在一起
+            if (dist < minSep) {
+              const push = (minSep - dist) * 0.52;
+              a.group.position.x = THREE.MathUtils.clamp(
+                a.group.position.x + nx * push,
+                a.bounds.minX,
+                a.bounds.maxX
+              );
+              a.group.position.z = THREE.MathUtils.clamp(
+                a.group.position.z + nz * push,
+                a.bounds.minZ,
+                a.bounds.maxZ
+              );
+              b.group.position.x = THREE.MathUtils.clamp(
+                b.group.position.x - nx * push,
+                b.bounds.minX,
+                b.bounds.maxX
+              );
+              b.group.position.z = THREE.MathUtils.clamp(
+                b.group.position.z - nz * push,
+                b.bounds.minZ,
+                b.bounds.maxZ
+              );
+              if (a.kind === 'fish' || a.kind === 'shrimp') {
+                a.group.position.y = THREE.MathUtils.clamp(
+                  a.group.position.y + ny * push * 0.6,
+                  a.bounds.minY,
+                  a.bounds.maxY
+                );
+              }
+              if (b.kind === 'fish' || b.kind === 'shrimp') {
+                b.group.position.y = THREE.MathUtils.clamp(
+                  b.group.position.y - ny * push * 0.6,
+                  b.bounds.minY,
+                  b.bounds.maxY
+                );
+              }
+            }
+          }
+        }
+      }
+
+      // 2. 個別活體移動行為更新
       for (const s of swimmers) {
+        if (s.kind === 'shrimp') {
+          // 米蝦「直升機式」三維停頓與飛行
+          s.shrimpTimer = (s.shrimpTimer ?? 2) - dt;
+          if (s.shrimpState === 'resting') {
+            // 停留覓食：微幅呼吸抖動、姿態平穩
+            s.group.rotation.z = THREE.MathUtils.lerp(s.group.rotation.z, 0, Math.min(1, dt * 6));
+            if (s.shrimpTimer <= 0) {
+              // 切換為直升機起飛，挑選魚缸內任意 3D 位置（包含高低與前後左右）
+              s.shrimpState = 'flying';
+              s.shrimpTimer = 3.5;
+              const landOnBottom = Math.random() < 0.55;
+              const targetY = landOnBottom
+                ? s.bounds.minY + Math.random() * 0.08
+                : s.bounds.minY + Math.random() * Math.max(0.2, s.bounds.maxY - s.bounds.minY);
+              s.shrimpTarget = new THREE.Vector3(
+                s.bounds.minX + Math.random() * (s.bounds.maxX - s.bounds.minX),
+                targetY,
+                s.bounds.minZ + Math.random() * (s.bounds.maxZ - s.bounds.minZ)
+              );
+            }
+          } else {
+            // 直升機三維飛行：斜向升降＋懸停轉向
+            const target = s.shrimpTarget ?? s.group.position;
+            const toX = target.x - s.group.position.x;
+            const toY = target.y - s.group.position.y;
+            const toZ = target.z - s.group.position.z;
+            const distToTarget = Math.hypot(toX, toY, toZ);
+
+            if (distToTarget < 0.08 || (s.shrimpTimer ?? 0) <= 0) {
+              // 抵達目標降落停頓（1.8 ~ 5.2 秒）
+              s.shrimpState = 'resting';
+              s.shrimpTimer = 1.8 + Math.random() * 3.4;
+              s.dirX = 0;
+              s.dirY = 0;
+              s.dirZ = 0;
+            } else {
+              const inv = 1 / distToTarget;
+              const desiredX = toX * inv;
+              const desiredY = toY * inv;
+              const desiredZ = toZ * inv;
+              s.dirX = THREE.MathUtils.lerp(s.dirX, desiredX, Math.min(1, dt * 4));
+              s.dirY = THREE.MathUtils.lerp(s.dirY, desiredY, Math.min(1, dt * 4));
+              s.dirZ = THREE.MathUtils.lerp(s.dirZ, desiredZ, Math.min(1, dt * 4));
+
+              // 接近目標時像直升機般減速懸停降落
+              const cruiseSpeed = s.speed * Math.min(1, distToTarget * 2.2 + 0.25);
+              s.group.position.x = THREE.MathUtils.clamp(
+                s.group.position.x + s.dirX * cruiseSpeed * dt,
+                s.bounds.minX,
+                s.bounds.maxX
+              );
+              s.group.position.y = THREE.MathUtils.clamp(
+                s.group.position.y + s.dirY * cruiseSpeed * dt,
+                s.bounds.minY,
+                s.bounds.maxY
+              );
+              s.group.position.z = THREE.MathUtils.clamp(
+                s.group.position.z + s.dirZ * cruiseSpeed * dt,
+                s.bounds.minZ,
+                s.bounds.maxZ
+              );
+
+              // 飛行時的水平朝向與爬升俯仰角
+              if (Math.hypot(s.dirX, s.dirZ) > 0.05) {
+                const targetYaw = Math.atan2(-s.dirZ, s.dirX);
+                let diff = targetYaw - s.currentYaw;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                s.currentYaw += diff * Math.min(1, dt * 7);
+                s.group.rotation.y = s.currentYaw;
+              }
+              const targetPitch = THREE.MathUtils.clamp(s.dirY * 0.45, -0.35, 0.45);
+              s.group.rotation.z = THREE.MathUtils.lerp(s.group.rotation.z, targetPitch, Math.min(1, dt * 6));
+            }
+          }
+          continue;
+        }
+
+        // 魚、鼠魚、螺：方向正規化，維持穩定游速
+        const horizLen = Math.hypot(s.dirX, s.dirZ) || 1;
+        s.dirX /= horizLen;
+        s.dirZ /= horizLen;
+
         const move = s.speed * dt;
         s.group.position.x += s.dirX * move;
         s.group.position.z += s.dirZ * move;
@@ -1293,7 +1529,13 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
 
         if (s.kind === 'fish') {
-          s.group.position.y = s.baseY + Math.sin(elapsed * 2.4 + s.phase) * 0.05;
+          s.baseY = THREE.MathUtils.clamp(
+            s.baseY + s.dirY * dt * 0.35,
+            s.bounds.minY + 0.2,
+            s.bounds.maxY
+          );
+          s.dirY *= Math.max(0, 1 - dt * 2.5);
+          s.group.position.y = s.baseY + Math.sin(elapsed * 2.4 + s.phase) * 0.04;
         } else if (s.kind === 'bottom') {
           s.group.position.y = s.baseY + Math.abs(Math.sin(elapsed * 3.0 + s.phase)) * 0.025;
         }
