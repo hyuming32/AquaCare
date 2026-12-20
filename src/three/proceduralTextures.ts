@@ -470,3 +470,137 @@ export function createBlendedSubstrateTopTextures(
 
   return { map, bumpMap };
 }
+
+/**
+ * 依據底砂外框周長點位，生成「沿周長 1:1 真實比例、絕無垂直拉伸」的底砂側邊剖面貼圖
+ */
+export function createBlendedSubstrateSkirtTextures(
+  perimeterPts: Array<{ x: number; z: number }>,
+  cellGrid: Array<{ type: SubstrateType; depthCm: number } | null>,
+  gridCols: number,
+  gridRows: number,
+  innerL: number,
+  innerW: number,
+  avgHeightUnits: number
+): SubstrateTexturePair {
+  // 計算整圈累計弧長
+  const cumLen: number[] = [0];
+  for (let i = 1; i < perimeterPts.length; i++) {
+    const dx = perimeterPts[i].x - perimeterPts[i - 1].x;
+    const dz = perimeterPts[i].z - perimeterPts[i - 1].z;
+    cumLen.push(cumLen[i - 1] + Math.hypot(dx, dz));
+  }
+  const totalLen = Math.max(0.1, cumLen[cumLen.length - 1]);
+
+  const width = 1024;
+  const height = 96;
+
+  const uniqueTypes = Array.from(
+    new Set(cellGrid.filter((c): c is { type: SubstrateType; depthCm: number } => Boolean(c)).map((c) => c.type))
+  );
+  const sourceColor = new Map<SubstrateType, Uint8ClampedArray>();
+  const sourceBump = new Map<SubstrateType, Uint8ClampedArray>();
+  const tileSize = 256;
+
+  const tempCanvas = document.createElement('canvas');
+  tempCanvas.width = tileSize;
+  tempCanvas.height = tileSize;
+  const tctx = tempCanvas.getContext('2d')!;
+
+  for (const t of uniqueTypes) {
+    const pair = createRealisticSubstrateTextures(t);
+    tctx.drawImage(pair.map.image as HTMLCanvasElement, 0, 0, tileSize, tileSize);
+    sourceColor.set(t, tctx.getImageData(0, 0, tileSize, tileSize).data);
+    tctx.drawImage(pair.bumpMap.image as HTMLCanvasElement, 0, 0, tileSize, tileSize);
+    sourceBump.set(t, tctx.getImageData(0, 0, tileSize, tileSize).data);
+    pair.map.dispose();
+    pair.bumpMap.dispose();
+  }
+
+  const outColorCanvas = document.createElement('canvas');
+  outColorCanvas.width = width;
+  outColorCanvas.height = height;
+  const outCtx = outColorCanvas.getContext('2d')!;
+  const outImg = outCtx.createImageData(width, height);
+
+  const outBumpCanvas = document.createElement('canvas');
+  outBumpCanvas.width = width;
+  outBumpCanvas.height = height;
+  const outBctx = outBumpCanvas.getContext('2d')!;
+  const outBimg = outBctx.createImageData(width, height);
+
+  const hash2 = (x: number, y: number) => {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  };
+  const fallbackType = uniqueTypes[0] || 'cory_river_sand';
+
+  // 依周長位置內插出對應的 (wx, wz)
+  const samplePerimeter = (dist: number) => {
+    let lo = 0;
+    let hi = cumLen.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cumLen[mid] <= dist) lo = mid;
+      else hi = mid;
+    }
+    const segLen = Math.max(0.0001, cumLen[hi] - cumLen[lo]);
+    const t = (dist - cumLen[lo]) / segLen;
+    return {
+      x: perimeterPts[lo].x + (perimeterPts[hi].x - perimeterPts[lo].x) * t,
+      z: perimeterPts[lo].z + (perimeterPts[hi].z - perimeterPts[lo].z) * t,
+    };
+  };
+
+  for (let px = 0; px < width; px++) {
+    const dist = (px / width) * totalLen;
+    const pt = samplePerimeter(dist);
+    const baseU = (pt.x + innerL / 2) / innerL;
+    const baseV = (pt.z + innerW / 2) / innerW;
+
+    for (let py = 0; py < height; py++) {
+      const vFrac = py / height; // 0 = 頂部, 1 = 缸底
+      // 交界處加入細微雜訊混砂過渡
+      const warp = (hash2(px * 0.35, py * 0.35) - 0.5) * 0.045 + Math.sin(vFrac * 12 + px * 0.05) * 0.015;
+      const su = Math.max(0, Math.min(0.999, baseU + warp));
+      const sv = Math.max(0, Math.min(0.999, baseV + warp * 0.5));
+      const col = Math.floor(su * gridCols);
+      const row = Math.floor(sv * gridRows);
+      const chosen = cellGrid[row * gridCols + col]?.type ?? fallbackType;
+
+      // 依真實世界長度（dist, vFrac * avgHeightUnits）1:1 取樣砂礫貼圖，完全不拉伸！
+      const density = chosen === 'cory_river_sand' || chosen === 'white_sand' ? 0.65 : 0.55;
+      const tx = Math.floor(((dist * density) % 1) * tileSize);
+      const ty = Math.floor((((vFrac * avgHeightUnits * density) % 1) + 1) % 1 * tileSize);
+      const tIdx = (ty * tileSize + tx) * 4;
+      const oIdx = (py * width + px) * 4;
+
+      const cData = sourceColor.get(chosen)!;
+      const bData = sourceBump.get(chosen)!;
+
+      // 底部稍微自然壓暗 12% 增加貼底層次感
+      const shade = 1.0 - vFrac * 0.14;
+      outImg.data[oIdx] = Math.round(cData[tIdx] * shade);
+      outImg.data[oIdx + 1] = Math.round(cData[tIdx + 1] * shade);
+      outImg.data[oIdx + 2] = Math.round(cData[tIdx + 2] * shade);
+      outImg.data[oIdx + 3] = 255;
+
+      outBimg.data[oIdx] = bData[tIdx];
+      outBimg.data[oIdx + 1] = bData[tIdx + 1];
+      outBimg.data[oIdx + 2] = bData[tIdx + 2];
+      outBimg.data[oIdx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  outBctx.putImageData(outBimg, 0, 0);
+
+  const map = new THREE.CanvasTexture(outColorCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+
+  const bumpMap = new THREE.CanvasTexture(outBumpCanvas);
+  bumpMap.anisotropy = 8;
+
+  return { map, bumpMap };
+}

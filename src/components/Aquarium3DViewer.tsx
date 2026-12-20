@@ -32,6 +32,7 @@ import type {
 } from '../types/aquarium';
 import { calculateTankVolumes } from '../utils/calculations';
 import {
+  createBlendedSubstrateSkirtTextures,
   createBlendedSubstrateTopTextures,
   createDriftwoodTextures,
   createNeriteSnailTexture,
@@ -639,18 +640,41 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
       if (perimeterPts.length > 2) {
         perimeterPts.push(perimeterPts[0]);
+        const cumLen: number[] = [0];
+        for (let i = 1; i < perimeterPts.length; i++) {
+          cumLen.push(
+            cumLen[i - 1] +
+              Math.hypot(
+                perimeterPts[i].x - perimeterPts[i - 1].x,
+                perimeterPts[i].z - perimeterPts[i - 1].z
+              )
+          );
+        }
+        const totalPerim = Math.max(0.1, cumLen[cumLen.length - 1]);
+
+        const skirtTex = createBlendedSubstrateSkirtTextures(
+          perimeterPts,
+          cellGrid,
+          gridCols,
+          gridRows,
+          innerL,
+          innerW,
+          maxSubH
+        );
+        texturesToDispose.push(skirtTex.map, skirtTex.bumpMap);
+
         const sPos: number[] = [];
         const sUv: number[] = [];
         const sIdx: number[] = [];
         for (let i = 0; i < perimeterPts.length; i++) {
           const pt = perimeterPts[i];
           const topY = getSurfaceYAt(pt.x, pt.z);
-          const u = (pt.x + subL / 2) / subL;
-          const v = 1 - (pt.z + subW / 2) / subW;
+          const u = cumLen[i] / totalPerim;
+          // 底部 v=0、頂部 v=1，對應 1:1 側剖面貼圖完全不拉伸
           sPos.push(pt.x, 0.01, pt.z);
-          sUv.push(u, Math.max(0.02, v * 0.96));
+          sUv.push(u, 0);
           sPos.push(pt.x, topY, pt.z);
-          sUv.push(u, v);
+          sUv.push(u, 1);
           if (i < perimeterPts.length - 1) {
             const a = i * 2;
             const b = i * 2 + 1;
@@ -664,8 +688,16 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         skirtGeo.setAttribute('uv', new THREE.Float32BufferAttribute(sUv, 2));
         skirtGeo.setIndex(sIdx);
         skirtGeo.computeVertexNormals();
-        const skirtMat = topMat.clone();
-        skirtMat.side = THREE.DoubleSide;
+        const skirtMat = new THREE.MeshPhysicalMaterial({
+          map: skirtTex.map,
+          bumpMap: skirtTex.bumpMap,
+          bumpScale: 0.035,
+          roughness: 1.0,
+          metalness: 0.0,
+          clearcoat: 0.0,
+          envMapIntensity: 0.0,
+          side: THREE.DoubleSide,
+        });
         const skirtMesh = new THREE.Mesh(skirtGeo, skirtMat);
         skirtMesh.receiveShadow = true;
         mainRoot.add(skirtMesh);
