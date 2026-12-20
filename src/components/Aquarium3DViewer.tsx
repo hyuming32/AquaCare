@@ -44,10 +44,7 @@ import {
   buildRealisticPlantMesh,
   type RealisticAssetContext,
 } from '../three/realisticModels';
-import {
-  createCausticsShaderMaterial,
-  createGodRayShaderMaterial,
-} from '../three/aquaticShaders';
+import { createGodRayShaderMaterial } from '../three/aquaticShaders';
 import {
   instantiateLivestockAsset,
   instantiatePlantAsset,
@@ -602,9 +599,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const topMat = new THREE.MeshPhysicalMaterial({
         map: blendedTop.map,
         bumpMap: blendedTop.bumpMap,
-        bumpScale: 0.04,
-        roughness: 0.9,
+        bumpScale: 0.035,
+        roughness: 1.0,
         metalness: 0.0,
+        clearcoat: 0.0,
+        envMapIntensity: 0.0,
       });
 
       // 1) 起伏頂面（彎角缸頂點收進前方圓弧邊界內）
@@ -732,8 +731,10 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     if (pebbleEntries.length > 0) {
       const pebbleGeo = new THREE.DodecahedronGeometry(1, 0);
       const pebbleMat = new THREE.MeshPhysicalMaterial({
-        roughness: 0.82,
-        metalness: 0.02,
+        roughness: 1.0,
+        metalness: 0.0,
+        clearcoat: 0.0,
+        envMapIntensity: 0.0,
       });
       const pebbleMesh = new THREE.InstancedMesh(pebbleGeo, pebbleMat, pebbleEntries.length);
       const dummy = new THREE.Object3D();
@@ -753,54 +754,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       mainRoot.add(pebbleMesh);
     }
 
-    // GLSL 真焦散光網動畫：與底砂使用同一套 56×36 細分與圓弧裁切，完全服貼起伏砂面絕不形成小水攤
-    const causticsMat = createCausticsShaderMaterial();
-    causticsMat.uniforms.uIntensity.value = 0.12;
-    const causticsGeo = new THREE.PlaneGeometry(subL - 0.02, subW - 0.02, 56, 36);
-    causticsGeo.rotateX(-Math.PI / 2);
-    {
-      const cPos = causticsGeo.attributes.position;
-      const cUv = causticsGeo.attributes.uv;
-      for (let i = 0; i < cPos.count; i++) {
-        const clamped = clampToCurvedFront(
-          cPos.getX(i),
-          cPos.getZ(i),
-          (subL - 0.02) / 2,
-          (subW - 0.02) / 2,
-          Math.max(0.02, subR - 0.01)
-        );
-        cPos.setXYZ(i, clamped.x, getSurfaceYAt(clamped.x, clamped.z) + 0.006, clamped.z);
-        cUv.setXY(i, (clamped.x + subL / 2) / subL, (clamped.z + subW / 2) / subW);
-      }
-      cPos.needsUpdate = true;
-      cUv.needsUpdate = true;
-    }
-    const causticsPlane = new THREE.Mesh(causticsGeo, causticsMat);
-    mainRoot.add(causticsPlane);
-
-    // 藍綠透光水體與水面（水體底部延伸至缸底 y=0.005，完全包覆底砂、絕不在砂面上出現水平切面水攤）
+    // 清澈水體高度與水面（移除焦散反光貼片與半透明水體方塊，讓水中完全通透、底砂零反光）
     const marginUnits = (tank.waterMarginCm ?? 2) * S;
     const dropUnits = Math.max(0, previewWaterDropCm * S);
     const waterTopY = Math.max(maxSubH + 0.15, H - marginUnits - dropUnits);
     const waterHeight = Math.max(0.1, waterTopY - maxSubH);
-    const fullWaterSpanY = Math.max(0.15, waterTopY - 0.005);
-
-    const waterBodyGeo =
-      tank.shape === 'curved'
-        ? createCurvedTankGeometry(waterL, fullWaterSpanY, waterW, innerCornerR)
-        : new THREE.BoxGeometry(waterL, fullWaterSpanY, waterW);
-    const waterBody = new THREE.Mesh(
-      waterBodyGeo,
-      new THREE.MeshPhysicalMaterial({
-        color: '#0d7a8a',
-        transparent: true,
-        opacity: 0.06,
-        roughness: 0.1,
-        depthWrite: false,
-      })
-    );
-    waterBody.position.set(0, 0.005 + fullWaterSpanY / 2, 0);
-    mainRoot.add(waterBody);
 
     const waterSurfaceGeo =
       tank.shape === 'curved'
@@ -1430,7 +1388,6 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       for (const m of mixers) {
         m.update(dt);
       }
-      causticsMat.uniforms.uTime.value = elapsed;
       godRayMat.uniforms.uTime.value = elapsed;
       waterSurface.position.y = waterTopY + Math.sin(elapsed * 2.0) * 0.008;
 
@@ -1755,7 +1712,6 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       for (const m of mixers) m.stopAllAction();
       currentEnvRT?.dispose();
       pmremGenerator.dispose();
-      causticsMat.dispose();
       godRayMat.dispose();
       texturesToDispose.forEach((t) => t.dispose());
       composer.dispose();
