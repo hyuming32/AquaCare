@@ -176,6 +176,114 @@ export function applyPlantSwayShader(
   material.needsUpdate = true;
 }
 
+export interface HornwortShaderUniforms {
+  uTime: { value: number };
+  uSwayStrength: { value: number };
+  uFlowDir: { value: THREE.Vector2 };
+  uFloatBandY: { value: number }; // 局部座標 y 高於此值視為漂浮段（隨水面微幅起伏）
+  uBacklightStrength: { value: number };
+}
+
+/**
+ * 金魚藻（Ceratophyllum demersum）專屬著色器：
+ * - 頂點著色器：過濾器水流緩慢擺動（離莖越遠 uv.x 與越靠近頂端擺幅越大、每株相位隨機）＋漂浮段隨水面輕微上下起伏
+ * - 片段著色器：輪生密集核心 AO（越近莖軸越暗）＋上方 LED 背光透射黃綠光感
+ */
+export function applyHornwortShader(
+  material: THREE.MeshPhysicalMaterial,
+  uniforms: HornwortShaderUniforms,
+  isLeaf: boolean
+) {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uSwayStrength = uniforms.uSwayStrength;
+    shader.uniforms.uFlowDir = uniforms.uFlowDir;
+    shader.uniforms.uFloatBandY = uniforms.uFloatBandY;
+    shader.uniforms.uBacklightStrength = uniforms.uBacklightStrength;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uTime;
+        uniform float uSwayStrength;
+        uniform vec2 uFlowDir;
+        uniform float uFloatBandY;
+        varying float vLeafDist;
+        varying float vWorldDepthFade;
+        varying float vTipHighlight;`
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vec3 localRef = transformed;
+        float plantPhase = 0.0;
+        #ifdef USE_INSTANCING
+          vec3 instPos = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+          localRef = (instanceMatrix * vec4(transformed, 1.0)).xyz;
+          // 依植株區域分群相位，讓同叢內鄰近節點協同擺動、不同株不同步
+          plantPhase = fract(sin(dot(floor(instPos.xz * 2.5 + 0.5), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
+          plantPhase += fract(sin(dot(instPos.xyz * 7.3, vec3(39.346, 11.135, 27.193))) * 14375.5453) * 0.65;
+        #else
+          plantPhase = fract(sin(dot(floor(transformed.xz * 2.5 + 0.5), vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
+        #endif
+
+        // uv.x = 0（莖基部）→ 1（細葉尖端），uv.y = 節點在莖上的生長進度（0=老基部，1=狐狸尾頂端）
+        #ifdef USE_UV
+          float leafReach = ${isLeaf ? 'clamp(uv.x, 0.0, 1.0)' : '0.18'};
+        #else
+          float leafReach = 0.35;
+        #endif
+
+        // 局部座標 y = 0 為水面下 6mm，y = -2.0 為底砂面
+        float topProximity = clamp((localRef.y + 2.05) / 2.05, 0.0, 1.0);
+        // 越靠近水面（漂浮段）與越靠近葉尖，擺動幅度越大
+        float swayAmp = uSwayStrength * (0.28 + pow(topProximity, 1.45) * 0.72) * (0.38 + pow(leafReach, 1.35) * 0.85);
+
+        float waveMain = sin(uTime * 0.92 + localRef.x * 2.1 + localRef.z * 1.7 + plantPhase);
+        float waveFine = sin(uTime * 2.15 - localRef.x * 3.8 + localRef.y * 3.2 + plantPhase * 1.4) * 0.26;
+        float drift = (0.30 + waveMain * 0.70 + waveFine) * swayAmp;
+
+        // 漂浮段（接近水面）隨水波輕微上下起伏
+        float floatMask = smoothstep(uFloatBandY - 0.35, uFloatBandY + 0.25, localRef.y);
+        float surfaceBob = sin(uTime * 1.35 + localRef.x * 3.2 - localRef.z * 2.4 + plantPhase) * 0.016 * floatMask;
+
+        transformed.x += uFlowDir.x * drift;
+        transformed.z += uFlowDir.y * drift + waveFine * swayAmp * 0.45;
+        transformed.y += surfaceBob - abs(drift) * 0.10;
+
+        vLeafDist = leafReach;
+        vWorldDepthFade = topProximity;
+        vTipHighlight = leafReach * (0.45 + 0.55 * topProximity);`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uBacklightStrength;
+        varying float vLeafDist;
+        varying float vWorldDepthFade;
+        varying float vTipHighlight;`
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `// 1) 輪生密集處 AO：靠近莖軸交會處自然壓暗，讓狐狸尾與瓶刷具有立體層次
+        float whorlCoreAO = mix(0.56, 1.0, smoothstep(0.0, 0.62, vLeafDist));
+        // 下段水域光線略弱
+        float depthAO = mix(0.76, 1.0, smoothstep(0.0, 0.75, vWorldDepthFade));
+        gl_FragColor.rgb *= whorlCoreAO * depthAO;
+
+        // 2) 頂光穿過細葉的柔和黃綠透光感
+        vec3 translucentGlow = vec3(0.46, 0.68, 0.14) * pow(clamp(vTipHighlight, 0.0, 1.0), 1.35) * uBacklightStrength;
+        gl_FragColor.rgb += translucentGlow * 0.42;
+        #include <dithering_fragment>`
+      );
+  };
+  material.customProgramCacheKey = () => `hornwort-photoreal-${isLeaf ? 'leaf' : 'stem'}`;
+  material.needsUpdate = true;
+}
+
 /**
  * 真實 GLSL 干涉波紋焦散著色器（非圓圈貼圖，柔和自然的水波折射光網）
  */

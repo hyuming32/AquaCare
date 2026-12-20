@@ -4,7 +4,9 @@ import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { LivestockItem, PlantItem } from '../types/aquarium';
 import {
   applyFishSwimShader,
+  applyHornwortShader,
   applyPlantSwayShader,
+  type HornwortShaderUniforms,
   type PlantSwayUniforms,
   type SwimShaderUniforms,
 } from './aquaticShaders';
@@ -12,10 +14,7 @@ import {
   buildRealisticLivestockMesh,
   type RealisticAssetContext,
 } from './realisticModels';
-import {
-  getRibbonPlantTextureSet,
-  getStemLeafTextureSet,
-} from './botanicalTextures';
+import { getStemLeafTextureSet } from './botanicalTextures';
 
 export interface RequiredModelEntry {
   key: string;
@@ -615,6 +614,465 @@ function createSoftMossStrandGeometry(length = 0.062, baseWidth = 0.0065): THREE
 }
 
 /**
+ * 金魚藻（Ceratophyllum demersum）立體二分叉針狀硬葉幾何：
+ * - 完全不用平面貼片或十字片，以 3 邊立體錐形管柱組裝主柄＋一級 Y 字分岔＋二級叉狀針尖
+ * - 略微朝 +Y（莖頂端方向）彎曲，沿線帶細小微鋸齒（micro-serrations），任何角度皆為立體
+ * - uv.x 編碼從莖基部 (0) 到針尖 (1) 的距離，供著色器做離莖擺動與核心 AO
+ */
+let cachedHornwortLeafGeo: THREE.BufferGeometry | null = null;
+function createHornwortForkedLeafGeometry(): THREE.BufferGeometry {
+  if (cachedHornwortLeafGeo) return cachedHornwortLeafGeo;
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const sides = 3; // 3 邊立體錐管，視覺為細針且三角形數最精簡
+
+  // 輔助函式：沿多段控制點建立帶微鋸齒的 3D 錐形管柱
+  const addTaperedSegment = (
+    pts: THREE.Vector3[],
+    radii: number[],
+    uValues: number[],
+    serrationAmp = 0.0014
+  ) => {
+    const baseVertexIndex = positions.length / 3;
+    const upRef = new THREE.Vector3(0, 1, 0);
+    const tangent = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const binormal = new THREE.Vector3();
+
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (i === 0) {
+        tangent.subVectors(pts[1], pts[0]).normalize();
+      } else if (i === pts.length - 1) {
+        tangent.subVectors(pts[i], pts[i - 1]).normalize();
+      } else {
+        tangent.subVectors(pts[i + 1], pts[i - 1]).normalize();
+      }
+
+      if (Math.abs(tangent.dot(upRef)) > 0.94) {
+        normal.set(1, 0, 0).cross(tangent).normalize();
+      } else {
+        normal.crossVectors(upRef, tangent).normalize();
+      }
+      binormal.crossVectors(tangent, normal).normalize();
+
+      const r = radii[i];
+      const u = uValues[i];
+      const isTip = i === pts.length - 1 && r <= 0.0005;
+
+      for (let s = 0; s < sides; s++) {
+        const ang = (s / sides) * Math.PI * 2 + i * 0.35;
+        // 葉緣細小鋸齒：於中段節點單側微向外突出，模擬金魚藻硬葉的微刺質感
+        const tooth = !isTip && i > 0 && i < pts.length - 1 && s === (i % sides) ? serrationAmp : 0;
+        const rad = r + tooth;
+        const cx = Math.cos(ang) * rad;
+        const cy = Math.sin(ang) * rad;
+        positions.push(
+          p.x + normal.x * cx + binormal.x * cy,
+          p.y + normal.y * cx + binormal.y * cy,
+          p.z + normal.z * cx + binormal.z * cy
+        );
+        uvs.push(u, s / sides);
+      }
+    }
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      for (let s = 0; s < sides; s++) {
+        const nextS = (s + 1) % sides;
+        const a = baseVertexIndex + i * sides + s;
+        const b = baseVertexIndex + i * sides + nextS;
+        const c = baseVertexIndex + (i + 1) * sides + s;
+        const d = baseVertexIndex + (i + 1) * sides + nextS;
+        // 右手系朝外繞序 (+radial)
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+  };
+
+  // 基準長度 1.0（實例化時再依每片葉子 1.2–2.6 cm 縮放，即 0.12–0.26 units）
+  // 1) 主柄段：略微朝莖頂端 (+Y) 上彎
+  const p0 = new THREE.Vector3(0.0, 0.0, 0.0);
+  const pMid = new THREE.Vector3(0.18, 0.025, 0.0);
+  const pFork1 = new THREE.Vector3(0.36, 0.068, 0.0);
+  addTaperedSegment([p0, pMid, pFork1], [0.034, 0.028, 0.023], [0.0, 0.18, 0.36], 0.009);
+
+  // 2) 第一次分岔（左支＋右支，夾角約 38°）
+  const pFork2L = new THREE.Vector3(0.68, 0.165, -0.155);
+  const pFork2R = new THREE.Vector3(0.67, 0.158, 0.152);
+  addTaperedSegment(
+    [pFork1, new THREE.Vector3(0.52, 0.112, -0.078), pFork2L],
+    [0.023, 0.020, 0.017],
+    [0.36, 0.52, 0.68],
+    0.010
+  );
+  addTaperedSegment(
+    [pFork1, new THREE.Vector3(0.52, 0.108, 0.076), pFork2R],
+    [0.023, 0.020, 0.017],
+    [0.36, 0.52, 0.67],
+    0.010
+  );
+
+  // 3) 第二次分岔（4 個細銳微彎針尖，像叉子）
+  addTaperedSegment(
+    [pFork2L, new THREE.Vector3(0.86, 0.228, -0.215), new THREE.Vector3(1.02, 0.29, -0.258)],
+    [0.017, 0.0115, 0.0035],
+    [0.68, 0.85, 1.0],
+    0.0085
+  );
+  addTaperedSegment(
+    [pFork2L, new THREE.Vector3(0.84, 0.242, -0.098), new THREE.Vector3(0.98, 0.308, -0.052)],
+    [0.017, 0.011, 0.0035],
+    [0.68, 0.84, 0.99],
+    0.0085
+  );
+  addTaperedSegment(
+    [pFork2R, new THREE.Vector3(0.83, 0.235, 0.094), new THREE.Vector3(0.97, 0.298, 0.05)],
+    [0.017, 0.011, 0.0035],
+    [0.67, 0.84, 0.98],
+    0.0085
+  );
+  addTaperedSegment(
+    [pFork2R, new THREE.Vector3(0.85, 0.218, 0.212), new THREE.Vector3(1.03, 0.275, 0.26)],
+    [0.017, 0.0115, 0.0035],
+    [0.67, 0.85, 1.0],
+    0.0085
+  );
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  cachedHornwortLeafGeo = geo;
+  return geo;
+}
+
+/**
+ * 依植物學形態建構金魚藻（Ceratophyllum demersum）叢聚：
+ * - 無根、5 株長短與彎曲各異的主莖（3 株漂浮水面附近＋2 株斜插後方底砂）＋3 條偶發分枝
+ * - 節間距由下段 1–2 cm 往頂端指數壓縮成密集「狐狸尾巴」
+ * - 每節輪生 6–12 片立體二分叉針葉，全部以單一 InstancedMesh 繪製維持 60fps
+ */
+function buildHornwortClump(
+  innerH: number,
+  sharedTimeUniform: { value: number },
+  rand: () => number,
+  randRange: (min: number, max: number) => number
+): THREE.Group {
+  const g = new THREE.Group();
+  const sandLocalY = -Math.min(innerH * 0.79, 2.02); // 斜插進底砂的局部 Y 座標
+
+  const hornwortUniforms: HornwortShaderUniforms = {
+    uTime: sharedTimeUniform,
+    uSwayStrength: { value: 0.072 },
+    uFlowDir: { value: new THREE.Vector2(-0.92, 0.24) }, // 模擬右側外掛過濾向左流的水流
+    uFloatBandY: { value: -0.45 },
+    uBacklightStrength: { value: 0.44 },
+  };
+
+  // 細長柔韌莖材質（直徑 1–2 mm）
+  const stemMat = new THREE.MeshPhysicalMaterial({
+    color: '#466b25',
+    roughness: 0.52,
+    metalness: 0.0,
+    clearcoat: 0.18,
+    clearcoatRoughness: 0.42,
+    transmission: 0.18,
+    thickness: 0.01,
+  });
+  applyHornwortShader(stemMat, hornwortUniforms, false);
+
+  // 輪生硬葉材質（MeshPhysicalMaterial：roughness 0.4–0.6、輕微 transmission 與微濕潤高光）
+  const leafMat = new THREE.MeshPhysicalMaterial({
+    color: '#ffffff',
+    roughness: 0.46,
+    metalness: 0.0,
+    clearcoat: 0.24,
+    clearcoatRoughness: 0.36,
+    transmission: 0.20,
+    thickness: 0.012,
+    sheen: 0.32,
+    sheenRoughness: 0.52,
+    sheenColor: new THREE.Color('#d2f472'),
+    side: THREE.DoubleSide,
+  });
+  applyHornwortShader(leafMat, hornwortUniforms, true);
+
+  interface StemSpec {
+    points: THREE.Vector3[];
+    radius: number; // 0.006–0.009 units = 直徑 1.2–1.8 mm
+    isFloating: boolean;
+    oldBaseDropRate: number; // 下段老葉掉落比例
+    baseLeafScale: number;
+  }
+
+  // 5 株集中在主缸中後方與右後角落，長度（15–28 cm）與彎曲方向各異，不整齊排列
+  const stems: StemSpec[] = [
+    // 1) 主漂浮長莖（約 27 cm）：右後方中層柔軟弧形上揚，向左飄出飽滿狐狸尾（貼合實拍圖主弧線）
+    {
+      points: [
+        new THREE.Vector3(0.68, -0.94, -0.34),
+        new THREE.Vector3(0.32, -0.58, -0.26),
+        new THREE.Vector3(-0.16, -0.22, -0.15),
+        new THREE.Vector3(-0.62, -0.09, -0.08),
+        new THREE.Vector3(-1.08, -0.17, 0.02),
+      ],
+      radius: 0.0085,
+      isFloating: true,
+      oldBaseDropRate: 0.38,
+      baseLeafScale: 1.08,
+    },
+    // 2) 雙弧漂浮莖（約 24 cm）：右後水面下方垂弧再往左上方水面輕揚
+    {
+      points: [
+        new THREE.Vector3(0.92, -0.18, -0.46),
+        new THREE.Vector3(0.56, -0.68, -0.38),
+        new THREE.Vector3(0.08, -0.64, -0.30),
+        new THREE.Vector3(-0.34, -0.26, -0.24),
+        new THREE.Vector3(-0.64, -0.07, -0.18),
+      ],
+      radius: 0.0078,
+      isFloating: true,
+      oldBaseDropRate: 0.32,
+      baseLeafScale: 1.0,
+    },
+    // 3) 右上漂浮短莖（約 17 cm）：緊貼右後水面下方形成後景層次
+    {
+      points: [
+        new THREE.Vector3(0.98, -0.11, -0.60),
+        new THREE.Vector3(0.64, -0.24, -0.54),
+        new THREE.Vector3(0.28, -0.18, -0.48),
+        new THREE.Vector3(-0.08, -0.09, -0.40),
+      ],
+      radius: 0.0072,
+      isFloating: true,
+      oldBaseDropRate: 0.25,
+      baseLeafScale: 0.92,
+    },
+    // 4) 斜插底砂長莖（約 25 cm，無根）：斜插後方底砂，柔軟弧形向右上方伸展
+    {
+      points: [
+        new THREE.Vector3(0.18, sandLocalY, -0.58),
+        new THREE.Vector3(0.26, sandLocalY * 0.72, -0.52),
+        new THREE.Vector3(0.42, sandLocalY * 0.44, -0.42),
+        new THREE.Vector3(0.52, -0.48, -0.36),
+        new THREE.Vector3(0.40, -0.15, -0.28),
+      ],
+      radius: 0.0082,
+      isFloating: false,
+      oldBaseDropRate: 0.45,
+      baseLeafScale: 1.02,
+    },
+    // 5) 斜插底砂中莖（約 19 cm，無根）：偏左後方底砂斜出，朝左上方微彎
+    {
+      points: [
+        new THREE.Vector3(-0.28, sandLocalY, -0.64),
+        new THREE.Vector3(-0.42, sandLocalY * 0.72, -0.58),
+        new THREE.Vector3(-0.56, sandLocalY * 0.42, -0.48),
+        new THREE.Vector3(-0.74, -0.56, -0.40),
+      ],
+      radius: 0.007,
+      isFloating: false,
+      oldBaseDropRate: 0.48,
+      baseLeafScale: 0.94,
+    },
+  ];
+
+  // 偶發分枝（從主莖 0、1、3 的中段節點自然分岔出 3 條次級枝條）
+  const branchConfigs = [
+    {
+      parentIdx: 0,
+      tAttach: 0.42,
+      offsets: [
+        new THREE.Vector3(-0.22, 0.12, -0.12),
+        new THREE.Vector3(-0.46, 0.24, -0.20),
+        new THREE.Vector3(-0.68, 0.22, -0.24),
+      ],
+    },
+    {
+      parentIdx: 1,
+      tAttach: 0.48,
+      offsets: [
+        new THREE.Vector3(0.18, 0.16, -0.08),
+        new THREE.Vector3(0.36, 0.34, -0.12),
+        new THREE.Vector3(0.48, 0.46, -0.08),
+      ],
+    },
+    {
+      parentIdx: 3,
+      tAttach: 0.56,
+      offsets: [
+        new THREE.Vector3(-0.18, 0.22, 0.06),
+        new THREE.Vector3(-0.38, 0.42, 0.10),
+        new THREE.Vector3(-0.54, 0.52, 0.14),
+      ],
+    },
+  ];
+
+  const allCurves: Array<{ curve: THREE.CatmullRomCurve3; spec: StemSpec }> = [];
+  for (const spec of stems) {
+    const curve = new THREE.CatmullRomCurve3(spec.points);
+    allCurves.push({ curve, spec });
+  }
+
+  for (const bc of branchConfigs) {
+    const parent = allCurves[bc.parentIdx];
+    const startPt = parent.curve.getPointAt(bc.tAttach);
+    const branchPts = [startPt.clone()];
+    for (const off of bc.offsets) {
+      const p = startPt.clone().add(off);
+      // 確保不穿出水面
+      p.y = Math.min(p.y, -0.05);
+      branchPts.push(p);
+    }
+    const branchCurve = new THREE.CatmullRomCurve3(branchPts);
+    allCurves.push({
+      curve: branchCurve,
+      spec: {
+        points: branchPts,
+        radius: 0.0062,
+        isFloating: parent.spec.isFloating,
+        oldBaseDropRate: 0.18,
+        baseLeafScale: 0.88,
+      },
+    });
+  }
+
+  // 建立所有細莖 Mesh 並收集全部輪生葉實例
+  const placements: Array<{ mat: THREE.Matrix4; col: THREE.Color }> = [];
+  const upVec = new THREE.Vector3(0, 1, 0);
+  const tangent = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+  const binormal = new THREE.Vector3();
+  const radialDir = new THREE.Vector3();
+  const leafDir = new THREE.Vector3();
+  const leafUp = new THREE.Vector3();
+  const leafSide = new THREE.Vector3();
+  const basisMat = new THREE.Matrix4();
+  const scaleMat = new THREE.Matrix4();
+  const transMat = new THREE.Matrix4();
+
+  for (const { curve, spec } of allCurves) {
+    const curveLen = curve.getLength(); // units (1 unit = 10 cm)
+    const tubeSegs = Math.max(12, Math.round(curveLen * 12));
+    const stemGeo = new THREE.TubeGeometry(curve, tubeSegs, spec.radius, 5, false);
+    const stemMesh = new THREE.Mesh(stemGeo, stemMat);
+    stemMesh.castShadow = true;
+    stemMesh.receiveShadow = true;
+    g.add(stemMesh);
+
+    // 依非線性節間距步進：下段 1.2–1.8 cm (0.12–0.18) → 頂端壓縮至 0.24–0.38 cm (0.024–0.038) 形成狐狸尾
+    let dist = 0.06;
+    let nodeIdx = 0;
+    while (dist < curveLen - 0.015) {
+      const t = THREE.MathUtils.clamp(dist / curveLen, 0, 1);
+      const pt = curve.getPointAt(t);
+      curve.getTangentAt(t, tangent).normalize();
+
+      if (Math.abs(tangent.dot(upVec)) > 0.94) {
+        normal.set(1, 0, 0).cross(tangent).normalize();
+      } else {
+        normal.crossVectors(upVec, tangent).normalize();
+      }
+      binormal.crossVectors(tangent, normal).normalize();
+
+      // 每個輪生節點的葉數：下段 6–7 片，中段 8–10 片，頂端狐狸尾 10–12 片
+      const leafCount = Math.round(THREE.MathUtils.lerp(6.5, 11.5, Math.pow(t, 1.35)) + randRange(-0.8, 0.8));
+      const clampedLeafCount = THREE.MathUtils.clamp(leafCount, 6, 12);
+
+      // 每個輪生節點的基礎 HSL（頂端亮黃綠 → 中段深橄欖綠 → 下段暗綠帶微褐）
+      const nodeHue = THREE.MathUtils.lerp(0.262, 0.208, Math.pow(t, 1.1)) + randRange(-0.016, 0.016);
+      const nodeSat = THREE.MathUtils.lerp(0.46, 0.74, Math.pow(t, 1.05)) + randRange(-0.06, 0.06);
+      const nodeLight = THREE.MathUtils.lerp(0.32, 0.64, Math.pow(t, 1.2)) + randRange(-0.04, 0.04);
+
+      // 葉子長度：1.2–2.5 cm (0.12–0.25 units)，頂端最尖端略收斂成毛球狀
+      const tipTaper = t > 0.84 ? THREE.MathUtils.lerp(1.0, 0.62, (t - 0.84) / 0.16) : 1.0;
+      const baseTaper = t < 0.22 ? THREE.MathUtils.lerp(0.78, 1.0, t / 0.22) : 1.0;
+      const nodeLeafLen = THREE.MathUtils.lerp(0.165, 0.235, Math.sin(t * Math.PI * 0.72 + 0.25)) * tipTaper * baseTaper * spec.baseLeafScale;
+
+      // 葉片相對莖切線的張角：下段展開像瓶刷，頂端向生長方向合攏成狐狸尾
+      const forwardTilt = THREE.MathUtils.lerp(0.32, 1.18, Math.pow(t, 1.75));
+      const angleOffset = (nodeIdx * 0.6180339887) * Math.PI * 2; // 黃金角錯開相鄰節點
+
+      for (let k = 0; k < clampedLeafCount; k++) {
+        // 下段老葉有較高機率隨機缺漏（模擬老化脫落）
+        if (t < 0.38 && rand() < spec.oldBaseDropRate * (1.0 - t / 0.38)) {
+          continue;
+        }
+
+        const theta = angleOffset + (k / clampedLeafCount) * Math.PI * 2 + randRange(-0.22, 0.22);
+        radialDir
+          .copy(normal)
+          .multiplyScalar(Math.cos(theta))
+          .addScaledVector(binormal, Math.sin(theta))
+          .normalize();
+
+        // 葉片主軸：由徑向向外並朝莖頂端（tangent）前傾
+        leafDir
+          .copy(radialDir)
+          .addScaledVector(tangent, forwardTilt + randRange(-0.14, 0.14))
+          .normalize();
+
+        // 讓幾何自身的 +Y（葉片微向上彎曲的方向）對齊莖頂端切線方向
+        leafSide.crossVectors(leafDir, tangent).normalize();
+        if (leafSide.lengthSq() < 0.001) {
+          leafSide.copy(binormal);
+        }
+        leafUp.crossVectors(leafSide, leafDir).normalize();
+
+        const len = THREE.MathUtils.clamp(nodeLeafLen * randRange(0.84, 1.18), 0.095, 0.255);
+        const thickScale = randRange(0.82, 1.16);
+
+        basisMat.makeBasis(leafDir, leafUp, leafSide);
+        scaleMat.makeScale(len, len * thickScale, len * thickScale);
+        transMat.makeTranslation(
+          pt.x + radialDir.x * spec.radius * 0.75,
+          pt.y + radialDir.y * spec.radius * 0.75,
+          pt.z + radialDir.z * spec.radius * 0.75
+        );
+
+        const finalMat = new THREE.Matrix4().multiplyMatrices(transMat, basisMat).multiply(scaleMat);
+
+        // 個別葉片顏色微調；下段老葉隨機附著褐色碎屑或褐藻色調
+        const isDetritusLeaf = t < 0.36 && rand() < 0.34;
+        const h = isDetritusLeaf ? randRange(0.10, 0.155) : nodeHue + randRange(-0.014, 0.014);
+        const s = isDetritusLeaf ? randRange(0.32, 0.46) : nodeSat + randRange(-0.05, 0.05);
+        const l = isDetritusLeaf ? randRange(0.22, 0.32) : nodeLight + randRange(-0.04, 0.04);
+        const col = new THREE.Color().setHSL(
+          h,
+          THREE.MathUtils.clamp(s, 0.24, 0.86),
+          THREE.MathUtils.clamp(l, 0.18, 0.74)
+        );
+
+        placements.push({ mat: finalMat, col });
+      }
+
+      // 下段節間距約 1.4–1.8 cm，往頂端指數壓縮至 0.24–0.36 cm
+      const step = THREE.MathUtils.lerp(0.165, 0.028, Math.pow(t, 1.35)) * randRange(0.86, 1.14);
+      dist += step;
+      nodeIdx++;
+    }
+  }
+
+  // 所有輪生分岔針葉共用單一立體幾何與單一 InstancedMesh（1 Draw Call）
+  const leafGeo = createHornwortForkedLeafGeometry();
+  const instanced = new THREE.InstancedMesh(leafGeo, leafMat, placements.length);
+  for (let i = 0; i < placements.length; i++) {
+    instanced.setMatrixAt(i, placements[i].mat);
+    instanced.setColorAt(i, placements[i].col);
+  }
+  instanced.instanceMatrix.needsUpdate = true;
+  if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
+  instanced.castShadow = true;
+  instanced.receiveShadow = true;
+  g.add(instanced);
+
+  return g;
+}
+
+/**
  * 照片級水下水草建構器（InstancedMesh + PBR 葉脈貼圖 + 透光 + 水流搖曳 + 底部 AO）
  * 優先嘗試透過 GLTFLoader 載入 .glb；缺檔時以高擬真程式植物學 InstancedMesh 呈現
  */
@@ -674,108 +1132,11 @@ export async function instantiatePlantAsset(
   const tmpColor = new THREE.Color();
 
   // =========================================================
-  // 1. 垂掛水草（鹿角苔／鐵皇冠風格寬帶狀葉片，徹底告別細線）
+  // 1. 金魚藻（Ceratophyllum demersum）：無根細莖＋輪生二分叉立體針葉＋狐狸尾頂端
   // =========================================================
   if (plant.style === 'floating') {
-    const ribbonTex = getRibbonPlantTextureSet();
-    const stemMat = new THREE.MeshPhysicalMaterial({
-      color: '#345720',
-      roughness: 0.65,
-      metalness: 0.0,
-      transmission: 0.12,
-      thickness: 0.015,
-    });
-    applyPlantSwayShader(stemMat, swayUniforms, true);
-
-    const ribbonMat = new THREE.MeshPhysicalMaterial({
-      color: '#ffffff',
-      map: ribbonTex.map,
-      alphaMap: ribbonTex.alphaMap,
-      normalMap: ribbonTex.normalMap,
-      normalScale: new THREE.Vector2(0.85, 0.85),
-      roughnessMap: ribbonTex.roughnessMap,
-      roughness: 0.58,
-      metalness: 0.0,
-      transmission: 0.32,
-      thickness: 0.018,
-      sheen: 0.45,
-      sheenRoughness: 0.65,
-      sheenColor: new THREE.Color('#b8e665'),
-      alphaTest: 0.42,
-      side: THREE.DoubleSide,
-    });
-    applyPlantSwayShader(ribbonMat, swayUniforms, true);
-
-    const runners: THREE.CatmullRomCurve3[] = [];
-    const runnerCount = 6;
-    for (let b = 0; b < runnerCount; b++) {
-      const zOff = (b - 2.5) * 0.13 + randRange(-0.04, 0.04);
-      const xStart = randRange(-0.42, -0.18);
-      const droop = innerH * randRange(0.24, 0.42);
-      const curve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(xStart, 0, zOff),
-        new THREE.Vector3(xStart + randRange(0.24, 0.36), -droop * 0.55, zOff + randRange(-0.06, 0.06)),
-        new THREE.Vector3(xStart + randRange(0.55, 0.72), -droop, zOff + randRange(-0.08, 0.08)),
-        new THREE.Vector3(xStart + randRange(0.86, 1.05), -droop * 0.52, zOff + randRange(-0.06, 0.06)),
-      ]);
-      runners.push(curve);
-      const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.009, 5, false), stemMat);
-      stem.castShadow = true;
-      stem.receiveShadow = true;
-      g.add(stem);
-    }
-
-    // 寬帶狀彎曲葉片 InstancedMesh
-    const leafGeo = createCurvedThickLeafGeometry(0.32, 0.088, 0.004, 0.032, 0.045, 0.34);
-    const placements: Array<{ pos: THREE.Vector3; rot: THREE.Euler; scale: THREE.Vector3; col: THREE.Color }> = [];
-
-    for (const curve of runners) {
-      const nodeCount = 7 + Math.floor(rand() * 4); // 每條莖葉數不規則
-      const pts = curve.getPoints(nodeCount);
-      for (let i = 1; i <= nodeCount; i++) {
-        const t = i / nodeCount;
-        const bladesHere = 2 + Math.floor(rand() * 3);
-        for (let k = 0; k < bladesHere; k++) {
-          const yaw = (k / bladesHere) * Math.PI * 2 + randRange(-0.55, 0.55) + i * 0.7;
-          // 隨水流微微向左下方垂掛展開
-          const pitch = randRange(-0.58, -0.12);
-          const roll = randRange(-0.45, 0.45);
-          const lenScale = randRange(0.74, 1.28) * (0.78 + t * 0.32);
-          const widScale = randRange(0.76, 1.26);
-
-          // 基部深橄欖綠 → 新葉嫩黃綠，每片 HSL 隨機微調
-          const h = THREE.MathUtils.lerp(0.25, 0.215, t) + randRange(-0.022, 0.022);
-          const s = THREE.MathUtils.lerp(0.46, 0.62, t) + randRange(-0.08, 0.08);
-          const l = THREE.MathUtils.lerp(0.56, 0.88, t) + randRange(-0.07, 0.07);
-          const col = new THREE.Color().setHSL(h, THREE.MathUtils.clamp(s, 0.25, 0.8), THREE.MathUtils.clamp(l, 0.38, 0.96));
-
-          placements.push({
-            pos: pts[i].clone().add(new THREE.Vector3(randRange(-0.02, 0.02), randRange(-0.02, 0.01), randRange(-0.02, 0.02))),
-            rot: new THREE.Euler(roll, yaw, pitch),
-            scale: new THREE.Vector3(lenScale, 1.0, widScale),
-            col,
-          });
-        }
-      }
-    }
-
-    const instanced = new THREE.InstancedMesh(leafGeo, ribbonMat, placements.length);
-    for (let i = 0; i < placements.length; i++) {
-      const p = placements[i];
-      dummy.position.copy(p.pos);
-      dummy.rotation.copy(p.rot);
-      dummy.scale.copy(p.scale);
-      dummy.updateMatrix();
-      instanced.setMatrixAt(i, dummy.matrix);
-      instanced.setColorAt(i, p.col);
-    }
-    instanced.instanceMatrix.needsUpdate = true;
-    if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
-    instanced.castShadow = true;
-    instanced.receiveShadow = true;
-    g.add(instanced);
-
-    return { group: g, status: 'placeholder', filename: manifest?.filename ?? null };
+    const hornwortGroup = buildHornwortClump(innerH, sharedTimeUniform, rand, randRange);
+    return { group: hornwortGroup, status: 'placeholder', filename: manifest?.filename ?? null };
   }
 
   // =========================================================
