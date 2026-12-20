@@ -1,575 +1,785 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Grid, Layers, Trash2, Sparkles } from 'lucide-react';
-import type { SubstrateType, SubstrateZone, TankProject } from '../types/aquarium';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Brush,
+  Eraser,
+  Layers,
+  MousePointerClick,
+  PaintBucket,
+  Redo2,
+  Square,
+  Undo2,
+} from 'lucide-react';
+import type { SubstrateGrid, TankProject } from '../types/aquarium';
 import { SUBSTRATE_META } from '../utils/calculations';
+import {
+  cloneSubstrateGrid,
+  computeConnectedRegions,
+  createPresetGrid,
+  getBrushFootprint,
+  getFloodFillCells,
+  getTankSubstrateGrid,
+  isGridEqual,
+  type ComputedSubstrateRegion,
+  type GridCoord,
+  type PaintableSubstrateType,
+} from '../utils/substrateGrid';
 
 interface SubstrateGridEditorProps {
   tank: TankProject;
-  onChangeSubstrates: (zones: SubstrateZone[]) => void;
+  onChangeGrid: (grid: SubstrateGrid) => void;
 }
 
-const ZONE_BORDER_COLORS = [
-  '#38bdf8',
-  '#f59e0b',
-  '#34d399',
-  '#a78bfa',
-  '#fb7185',
-  '#facc15',
+type EditorTool = 'brush' | 'rect' | 'bucket' | 'eraser' | 'select';
+type BrushSize = 1 | 2 | 3;
+
+const PAINTABLE_MATERIALS: PaintableSubstrateType[] = [
+  'american_silica',
+  'cory_river_sand',
+  'aqua_soil',
+  'oiso_gravel',
+  'white_sand',
 ];
+
+const DEFAULT_BRAND_BY_MATERIAL: Record<PaintableSubstrateType, string> = {
+  american_silica: '美國矽砂（顆粒偏粗）',
+  cory_river_sand: 'Suisaku 水作 日本鼠魚專用川砂',
+  aqua_soil: 'ADA / 水草黑土',
+  oiso_gravel: '天然大磯砂',
+  white_sand: '化妝細白砂',
+};
+
+const MAX_HISTORY = 40;
 
 export const SubstrateGridEditor: React.FC<SubstrateGridEditorProps> = ({
   tank,
-  onChangeSubstrates,
+  onChangeGrid,
 }) => {
   const cols = tank.substrateGridCols || 16;
   const rows = tank.substrateGridRows || 10;
 
-  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(
-    tank.substrates[0]?.id ?? null
+  // 由 tank 取得目前有效格子地圖（若為舊資料會自動由矩形遷移）
+  const persistedGrid = useMemo(() => getTankSubstrateGrid(tank), [tank]);
+
+  // 本機繪圖中草稿（拖曳筆刷／矩形時即時預覽，放開滑鼠才送出持久化，零卡頓）
+  const [draftGrid, setDraftGrid] = useState<SubstrateGrid | null>(null);
+  const activeGrid = draftGrid ?? persistedGrid;
+
+  // Undo / Redo 歷史堆疊
+  const [past, setPast] = useState<SubstrateGrid[]>([]);
+  const [future, setFuture] = useState<SubstrateGrid[]>([]);
+  const prevTankIdRef = useRef(tank.id);
+
+  useEffect(() => {
+    if (prevTankIdRef.current !== tank.id) {
+      prevTankIdRef.current = tank.id;
+      setPast([]);
+      setFuture([]);
+      setDraftGrid(null);
+      setSelectedRegionId(null);
+    }
+  }, [tank.id]);
+
+  // 編輯工具狀態
+  const [tool, setTool] = useState<EditorTool>('brush');
+  const [brushSize, setBrushSize] = useState<BrushSize>(1);
+  const [paintMaterial, setPaintMaterial] = useState<PaintableSubstrateType>('american_silica');
+  const [paintThickness, setPaintThickness] = useState<number>(1.0);
+  const [selectedRegionId, setSelectedRegionId] = useState<string | null>(null);
+
+  // 互動狀態：滑鼠懸停格、拖曳起點與目前格
+  const [hoverCell, setHoverCell] = useState<GridCoord | null>(null);
+  const [isPointerDown, setIsPointerDown] = useState(false);
+  const [rectStart, setRectStart] = useState<GridCoord | null>(null);
+  const [rectEnd, setRectEnd] = useState<GridCoord | null>(null);
+  const strokeBeforeRef = useRef<SubstrateGrid | null>(null);
+  const draftGridRef = useRef<SubstrateGrid | null>(null);
+  draftGridRef.current = draftGrid;
+
+  // 即時透過 Flood Fill 計算連通分區
+  const regions = useMemo(
+    () => computeConnectedRegions(activeGrid, tank.lengthCm, tank.widthCm),
+    [activeGrid, tank.lengthCm, tank.widthCm]
   );
-  const [drawType, setDrawType] = useState<SubstrateType>('cory_river_sand');
-  const [drawDepthMm, setDrawDepthMm] = useState<number>(10);
 
-  // 拖曳框選狀態
-  const [dragStart, setDragStart] = useState<{ col: number; row: number } | null>(null);
-  const [dragCurrent, setDragCurrent] = useState<{ col: number; row: number } | null>(null);
-  const gridRef = useRef<HTMLDivElement | null>(null);
+  // 快速反查每個格子屬於哪個分區
+  const cellToRegionId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const reg of regions) {
+      for (const c of reg.cells) {
+        map.set(`${c.row},${c.col}`, reg.id);
+      }
+    }
+    return map;
+  }, [regions]);
 
-  const selectedZone = useMemo(
-    () => tank.substrates.find((z) => z.id === selectedZoneId) ?? null,
-    [tank.substrates, selectedZoneId]
+  const selectedRegion: ComputedSubstrateRegion | null = useMemo(
+    () => regions.find((r) => r.id === selectedRegionId) ?? null,
+    [regions, selectedRegionId]
   );
 
-  // 計算每個格子的實際寬高（公分）
-  const cellWidthCm = (tank.lengthCm / cols).toFixed(1);
-  const cellDepthCm = (tank.widthCm / rows).toFixed(1);
+  // 計算裸缸統計
+  const bareStats = useMemo(() => {
+    const total = rows * cols;
+    const filled = regions.reduce((sum, r) => sum + r.cellCount, 0);
+    const bareCells = Math.max(0, total - filled);
+    const cellArea = (tank.lengthCm * tank.widthCm) / Math.max(1, total);
+    return {
+      bareCells,
+      bareAreaCm2: Math.round(bareCells * cellArea),
+    };
+  }, [regions, rows, cols, tank.lengthCm, tank.widthCm]);
 
-  const getCellFromPointer = (clientX: number, clientY: number) => {
-    const el = gridRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(rect.width - 1, clientX - rect.left));
-    const y = Math.max(0, Math.min(rect.height - 1, clientY - rect.top));
-    const col = Math.min(cols - 1, Math.floor((x / rect.width) * cols));
-    const row = Math.min(rows - 1, Math.floor((y / rect.height) * rows));
-    return { col, row };
+  // 提交新格子地圖並推入 Undo 歷史
+  const commitGridChange = useCallback(
+    (nextGrid: SubstrateGrid, previousOverride?: SubstrateGrid) => {
+      const prev = previousOverride ?? persistedGrid;
+      if (isGridEqual(prev, nextGrid)) return;
+      setPast((h) => [...h.slice(-(MAX_HISTORY - 1)), cloneSubstrateGrid(prev)]);
+      setFuture([]);
+      onChangeGrid(nextGrid);
+    },
+    [persistedGrid, onChangeGrid]
+  );
+
+  const handleUndo = useCallback(() => {
+    setPast((prevPast) => {
+      if (prevPast.length === 0) return prevPast;
+      const target = prevPast[prevPast.length - 1];
+      setFuture((f) => [cloneSubstrateGrid(persistedGrid), ...f.slice(0, MAX_HISTORY - 1)]);
+      onChangeGrid(target);
+      return prevPast.slice(0, -1);
+    });
+  }, [persistedGrid, onChangeGrid]);
+
+  const handleRedo = useCallback(() => {
+    setFuture((prevFuture) => {
+      if (prevFuture.length === 0) return prevFuture;
+      const target = prevFuture[0];
+      setPast((p) => [...p.slice(-(MAX_HISTORY - 1)), cloneSubstrateGrid(persistedGrid)]);
+      onChangeGrid(target);
+      return prevFuture.slice(1);
+    });
+  }, [persistedGrid, onChangeGrid]);
+
+  // 支援 Ctrl/Cmd+Z 復原與 Ctrl/Cmd+Shift+Z / Ctrl+Y 重做
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
+  // 在草稿上套用筆刷或橡皮擦
+  const paintBrushAt = (base: SubstrateGrid, row: number, col: number, erase: boolean): SubstrateGrid => {
+    const next = cloneSubstrateGrid(base);
+    const footprint = getBrushFootprint(row, col, brushSize, rows, cols);
+    const val = erase
+      ? null
+      : {
+          materialId: paintMaterial,
+          thickness: Number(Math.max(0.1, paintThickness).toFixed(2)),
+          customName: DEFAULT_BRAND_BY_MATERIAL[paintMaterial],
+        };
+    for (const pt of footprint) {
+      next[pt.row][pt.col] = val ? { ...val } : null;
+    }
+    return next;
   };
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // 若點擊到分區標籤按鈕，不觸發新框選
-    if ((e.target as HTMLElement).dataset.zoneBadge === 'true') return;
-    const cell = getCellFromPointer(e.clientX, e.clientY);
-    if (!cell) return;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    setDragStart(cell);
-    setDragCurrent(cell);
-  };
+  // 全域放開滑鼠：結束筆刷或矩形拖曳並提交歷史
+  useEffect(() => {
+    if (!isPointerDown) return;
+    const onWindowPointerUp = () => {
+      setIsPointerDown(false);
+      if (tool === 'rect' && rectStart && rectEnd) {
+        const minR = Math.min(rectStart.row, rectEnd.row);
+        const maxR = Math.max(rectStart.row, rectEnd.row);
+        const minC = Math.min(rectStart.col, rectEnd.col);
+        const maxC = Math.max(rectStart.col, rectEnd.col);
+        const next = cloneSubstrateGrid(persistedGrid);
+        for (let r = minR; r <= maxR; r++) {
+          for (let c = minC; c <= maxC; c++) {
+            next[r][c] = {
+              materialId: paintMaterial,
+              thickness: Number(Math.max(0.1, paintThickness).toFixed(2)),
+              customName: DEFAULT_BRAND_BY_MATERIAL[paintMaterial],
+            };
+          }
+        }
+        commitGridChange(next);
+        setRectStart(null);
+        setRectEnd(null);
+      } else if ((tool === 'brush' || tool === 'eraser') && draftGridRef.current) {
+        const finalGrid = draftGridRef.current;
+        const before = strokeBeforeRef.current ?? persistedGrid;
+        setDraftGrid(null);
+        strokeBeforeRef.current = null;
+        commitGridChange(finalGrid, before);
+      }
+    };
+    window.addEventListener('pointerup', onWindowPointerUp);
+    return () => window.removeEventListener('pointerup', onWindowPointerUp);
+  }, [isPointerDown, tool, rectStart, rectEnd, persistedGrid, paintMaterial, paintThickness, commitGridChange]);
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragStart) return;
-    const cell = getCellFromPointer(e.clientX, e.clientY);
-    if (cell) setDragCurrent(cell);
-  };
+  const handleCellPointerDown = (row: number, col: number, e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
 
-  const handlePointerUp = () => {
-    if (!dragStart || !dragCurrent) {
-      setDragStart(null);
-      setDragCurrent(null);
+    if (tool === 'select') {
+      const regId = cellToRegionId.get(`${row},${col}`) ?? null;
+      setSelectedRegionId(regId);
       return;
     }
 
-    const minCol = Math.min(dragStart.col, dragCurrent.col);
-    const maxCol = Math.max(dragStart.col, dragCurrent.col);
-    const minRow = Math.min(dragStart.row, dragCurrent.row);
-    const maxRow = Math.max(dragStart.row, dragCurrent.row);
-    const colSpan = maxCol - minCol + 1;
-    const rowSpan = maxRow - minRow + 1;
+    if (tool === 'bucket') {
+      const targets = getFloodFillCells(persistedGrid, row, col);
+      const next = cloneSubstrateGrid(persistedGrid);
+      for (const pt of targets) {
+        next[pt.row][pt.col] = {
+          materialId: paintMaterial,
+          thickness: Number(Math.max(0.1, paintThickness).toFixed(2)),
+          customName: DEFAULT_BRAND_BY_MATERIAL[paintMaterial],
+        };
+      }
+      commitGridChange(next);
+      return;
+    }
 
-    // 如果是單純點一下（1x1），優先檢查是否點到既有分區來選取編輯
-    if (colSpan === 1 && rowSpan === 1) {
-      for (let i = tank.substrates.length - 1; i >= 0; i--) {
-        const z = tank.substrates[i];
-        if (
-          minCol >= z.col &&
-          minCol < z.col + z.colSpan &&
-          minRow >= z.row &&
-          minRow < z.row + z.rowSpan
-        ) {
-          setSelectedZoneId(z.id);
-          setDragStart(null);
-          setDragCurrent(null);
-          return;
+    if (tool === 'rect') {
+      setIsPointerDown(true);
+      setRectStart({ row, col });
+      setRectEnd({ row, col });
+      return;
+    }
+
+    // 筆刷或橡皮擦
+    setIsPointerDown(true);
+    strokeBeforeRef.current = cloneSubstrateGrid(persistedGrid);
+    const updated = paintBrushAt(persistedGrid, row, col, tool === 'eraser');
+    setDraftGrid(updated);
+  };
+
+  const handleCellPointerEnter = (row: number, col: number) => {
+    setHoverCell({ row, col });
+    if (!isPointerDown) return;
+
+    if (tool === 'rect') {
+      setRectEnd({ row, col });
+      return;
+    }
+
+    if (tool === 'brush' || tool === 'eraser') {
+      setDraftGrid((prev) => paintBrushAt(prev ?? persistedGrid, row, col, tool === 'eraser'));
+    }
+  };
+
+  // 滑鼠移過格子時的即時預覽範圍（Set of "row,col"）
+  const previewCellSet = useMemo(() => {
+    const set = new Set<string>();
+    if (tool === 'rect' && isPointerDown && rectStart && rectEnd) {
+      const minR = Math.min(rectStart.row, rectEnd.row);
+      const maxR = Math.max(rectStart.row, rectEnd.row);
+      const minC = Math.min(rectStart.col, rectEnd.col);
+      const maxC = Math.max(rectStart.col, rectEnd.col);
+      for (let r = minR; r <= maxR; r++) {
+        for (let c = minC; c <= maxC; c++) {
+          set.add(`${r},${c}`);
         }
       }
+      return set;
     }
+    if (!hoverCell) return set;
 
-    const ratioPercent = Math.round(((colSpan * rowSpan) / (cols * rows)) * 100);
-    const meta = SUBSTRATE_META[drawType];
-    const newZone: SubstrateZone = {
-      id: `sub-${Date.now()}`,
-      label: `分區 ${tank.substrates.length + 1}`,
-      type: drawType,
-      customName: meta.label,
-      depthCm: Number((drawDepthMm / 10).toFixed(1)),
-      ratioPercent,
-      col: minCol,
-      row: minRow,
-      colSpan,
-      rowSpan,
-    };
-
-    onChangeSubstrates([...tank.substrates, newZone]);
-    setSelectedZoneId(newZone.id);
-    setDragStart(null);
-    setDragCurrent(null);
-  };
-
-  const updateSelectedZone = (patch: Partial<SubstrateZone>) => {
-    if (!selectedZoneId) return;
-    onChangeSubstrates(
-      tank.substrates.map((z) => {
-        if (z.id !== selectedZoneId) return z;
-        const updated = { ...z, ...patch };
-        updated.ratioPercent = Math.round(((updated.colSpan * updated.rowSpan) / (cols * rows)) * 100);
-        return updated;
-      })
-    );
-  };
-
-  const deleteZone = (id: string) => {
-    const next = tank.substrates.filter((z) => z.id !== id);
-    onChangeSubstrates(next);
-    if (selectedZoneId === id) {
-      setSelectedZoneId(next[0]?.id ?? null);
+    if (tool === 'brush' || tool === 'eraser') {
+      for (const pt of getBrushFootprint(hoverCell.row, hoverCell.col, brushSize, rows, cols)) {
+        set.add(`${pt.row},${pt.col}`);
+      }
+    } else if (tool === 'rect') {
+      set.add(`${hoverCell.row},${hoverCell.col}`);
+    } else if (tool === 'bucket') {
+      for (const pt of getFloodFillCells(activeGrid, hoverCell.row, hoverCell.col)) {
+        set.add(`${pt.row},${pt.col}`);
+      }
     }
-  };
+    return set;
+  }, [tool, isPointerDown, rectStart, rectEnd, hoverCell, brushSize, rows, cols, activeGrid]);
 
-  const applyQuickSplit = (mode: 'full' | 'left_right_37' | 'left_right_55') => {
-    if (mode === 'full') {
-      const z: SubstrateZone = {
-        id: `sub-${Date.now()}`,
-        label: '全缸底砂',
-        type: drawType,
-        customName: SUBSTRATE_META[drawType].label,
-        depthCm: Number((drawDepthMm / 10).toFixed(1)),
-        ratioPercent: 100,
-        col: 0,
-        row: 0,
-        colSpan: cols,
-        rowSpan: rows,
+  // 整區修改選中分區的材質、厚度或品牌名稱
+  const updateSelectedRegion = (patch: {
+    materialId?: PaintableSubstrateType;
+    thickness?: number;
+    customName?: string;
+  }) => {
+    if (!selectedRegion) return;
+    const next = cloneSubstrateGrid(persistedGrid);
+    const nextMat = patch.materialId ?? selectedRegion.materialId;
+    const nextThick =
+      patch.thickness !== undefined
+        ? Number(Math.max(0.1, patch.thickness).toFixed(2))
+        : selectedRegion.thickness;
+    const nextName = patch.customName !== undefined ? patch.customName : selectedRegion.customName;
+
+    for (const pt of selectedRegion.cells) {
+      next[pt.row][pt.col] = {
+        materialId: nextMat,
+        thickness: nextThick,
+        customName: nextName || undefined,
       };
-      onChangeSubstrates([z]);
-      setSelectedZoneId(z.id);
-    } else {
-      const splitCol = mode === 'left_right_37' ? Math.max(1, Math.round(cols * 0.31)) : Math.floor(cols / 2);
-      const z1: SubstrateZone = {
-        id: `sub-${Date.now()}-l`,
-        label: '左區底砂',
-        type: 'american_silica',
-        customName: '美國矽砂',
-        depthCm: 1.0,
-        ratioPercent: Math.round((splitCol / cols) * 100),
-        col: 0,
-        row: 0,
-        colSpan: splitCol,
-        rowSpan: rows,
-      };
-      const z2: SubstrateZone = {
-        id: `sub-${Date.now()}-r`,
-        label: '右區底砂',
-        type: 'cory_river_sand',
-        customName: 'Suisaku 水作 日本鼠魚專用川砂',
-        depthCm: 1.0,
-        ratioPercent: Math.round(((cols - splitCol) / cols) * 100),
-        col: splitCol,
-        row: 0,
-        colSpan: cols - splitCol,
-        rowSpan: rows,
-      };
-      onChangeSubstrates([z1, z2]);
-      setSelectedZoneId(z1.id);
     }
+    commitGridChange(next);
   };
 
-  // 計算拖曳中的預覽框
-  const dragBox = useMemo(() => {
-    if (!dragStart || !dragCurrent) return null;
-    const minCol = Math.min(dragStart.col, dragCurrent.col);
-    const maxCol = Math.max(dragStart.col, dragCurrent.col);
-    const minRow = Math.min(dragStart.row, dragCurrent.row);
-    const maxRow = Math.max(dragStart.row, dragCurrent.row);
-    return {
-      col: minCol,
-      row: minRow,
-      colSpan: maxCol - minCol + 1,
-      rowSpan: maxRow - minRow + 1,
-    };
-  }, [dragStart, dragCurrent]);
+  // 清空選中分區為裸缸
+  const clearSelectedRegion = () => {
+    if (!selectedRegion) return;
+    const next = cloneSubstrateGrid(persistedGrid);
+    for (const pt of selectedRegion.cells) {
+      next[pt.row][pt.col] = null;
+    }
+    commitGridChange(next);
+    setSelectedRegionId(null);
+  };
+
+  // 三個快速配置按鈕（直接寫入格子地圖，支援復原）
+  const applyPreset = (mode: 'ratio37' | 'split50' | 'single') => {
+    const next = createPresetGrid(mode, cols, rows);
+    commitGridChange(next);
+    setSelectedRegionId(null);
+  };
 
   return (
     <div className="space-y-4">
-      {/* 頂部資訊與工具條（致敬上視圖方格分區風格） */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-700/80 bg-slate-900/70 px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-1 font-medium text-cyan-200">
-            <Grid className="h-3.5 w-3.5" />
-            {cols} × {rows} 格｜{tank.lengthCm} × {tank.widthCm} cm
-          </span>
-          <span className="text-slate-400">
-            每格約 {cellWidthCm} × {cellDepthCm} cm・拖曳框選格子建立底砂分區，點分區可編輯
-          </span>
+      {/* 標題與三個快速配置按鈕 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-cyan-200 flex items-center gap-1.5">
+            <Layers className="h-4 w-4 text-cyan-400" />
+            底砂分布上視圖（{cols}×{rows} 格子地圖・支援任意不規則形狀）
+          </h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            相同材質與厚度相連會自動合併分區並繪製外輪廓；可用筆刷、矩形、油漆桶或橡皮擦自由繪製（支援 Ctrl/Cmd+Z 復原）。
+          </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
-            onClick={() => applyQuickSplit('left_right_37')}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:border-cyan-400/50 hover:text-cyan-200 transition"
+            onClick={() => applyPreset('ratio37')}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-cyan-500/20 border border-slate-700 transition"
           >
             套用 3:7 雙底砂
           </button>
           <button
             type="button"
-            onClick={() => applyQuickSplit('left_right_55')}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:border-cyan-400/50 hover:text-cyan-200 transition"
+            onClick={() => applyPreset('split50')}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-cyan-500/20 border border-slate-700 transition"
           >
             對半雙底砂
           </button>
           <button
             type="button"
-            onClick={() => applyQuickSplit('full')}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:border-cyan-400/50 hover:text-cyan-200 transition"
+            onClick={() => applyPreset('single')}
+            className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-cyan-500/20 border border-slate-700 transition"
           >
             全缸單一底砂
           </button>
         </div>
       </div>
 
-      {/* 繪製預設底砂筆刷選擇列 */}
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-slate-400 flex items-center gap-1">
-          <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
-          框選新分區預設材質：
-        </span>
-        {(Object.keys(SUBSTRATE_META) as SubstrateType[]).map((type) => {
-          const meta = SUBSTRATE_META[type];
-          const active = drawType === type;
-          return (
-            <button
-              key={type}
-              type="button"
-              onClick={() => setDrawType(type)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 transition ${
-                active
-                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
-                  : 'border-slate-700/80 bg-slate-900/60 text-slate-300 hover:border-slate-500'
-              }`}
-            >
-              <span
-                className="h-3 w-3 rounded-sm border border-white/25"
-                style={{ backgroundColor: meta.color }}
-              />
-              {meta.label}
-            </button>
-          );
-        })}
+      {/* 格子上方編輯工具列 */}
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/90 p-2.5 text-xs">
+        {/* 繪圖工具按鈕 */}
+        <div className="flex items-center gap-1 rounded-xl bg-slate-950/90 p-1 border border-slate-800">
+          {(
+            [
+              { id: 'brush', label: '筆刷', icon: Brush },
+              { id: 'rect', label: '矩形', icon: Square },
+              { id: 'bucket', label: '油漆桶', icon: PaintBucket },
+              { id: 'eraser', label: '橡皮擦', icon: Eraser },
+              { id: 'select', label: '選區', icon: MousePointerClick },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = tool === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTool(item.id)}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-semibold transition ${
+                  active
+                    ? 'bg-cyan-500 text-slate-950 shadow'
+                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
 
-        <div className="ml-auto flex items-center gap-1.5">
-          <span className="text-slate-400">預設厚度</span>
-          <input
-            type="number"
-            min={0}
-            max={120}
-            step={5}
-            value={drawDepthMm}
-            onChange={(e) => setDrawDepthMm(Math.max(0, Number(e.target.value)))}
-            className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center text-slate-100"
-          />
-          <span className="text-slate-400">mm</span>
+        {/* 筆刷大小（1×1 / 2×2 / 3×3） */}
+        {(tool === 'brush' || tool === 'eraser') && (
+          <div className="flex items-center gap-1 rounded-xl bg-slate-950/90 px-2 py-1 border border-slate-800">
+            <span className="text-[11px] text-slate-400 mr-0.5">大小</span>
+            {([1, 2, 3] as BrushSize[]).map((sz) => (
+              <button
+                key={sz}
+                type="button"
+                onClick={() => setBrushSize(sz)}
+                className={`rounded-md px-2 py-0.5 font-mono text-[11px] transition ${
+                  brushSize === sz
+                    ? 'bg-emerald-400 text-slate-950 font-bold'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                {sz}×{sz}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* 材質與厚度選擇（筆刷／矩形／油漆桶模式） */}
+        {tool !== 'eraser' && tool !== 'select' && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-950/90 px-2 py-1 border border-slate-800">
+            <span className="text-[11px] text-slate-400">材質</span>
+            <div className="flex items-center gap-1">
+              {PAINTABLE_MATERIALS.map((m) => {
+                const meta = SUBSTRATE_META[m];
+                const active = paintMaterial === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setPaintMaterial(m)}
+                    title={meta.label}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] border transition ${
+                      active
+                        ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100 font-semibold'
+                        : 'border-slate-700/70 bg-slate-900 text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-sm border border-white/30"
+                      style={{ backgroundColor: meta.color }}
+                    />
+                    <span className="hidden md:inline">{meta.label.split('（')[0]}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <label className="inline-flex items-center gap-1 pl-1.5 border-l border-slate-800 text-[11px] text-slate-400">
+              厚度
+              <input
+                type="number"
+                min={0.2}
+                max={12}
+                step={0.1}
+                value={paintThickness}
+                onChange={(e) => setPaintThickness(Math.max(0.1, Number(e.target.value) || 1.0))}
+                className="w-14 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-center text-xs text-slate-100"
+              />
+              cm
+            </label>
+          </div>
+        )}
+
+        {/* 復原 / 重做 */}
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={past.length === 0}
+            title="復原 (Ctrl/Cmd+Z)"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed transition"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+            復原
+          </button>
+          <button
+            type="button"
+            onClick={handleRedo}
+            disabled={future.length === 0}
+            title="重做 (Ctrl/Cmd+Shift+Z)"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed transition"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+            重做
+          </button>
         </div>
       </div>
 
-      {/* 上視圖方格畫布本體 */}
-      <div className="rounded-2xl border border-slate-700/80 bg-slate-950/90 p-3 sm:p-4">
-        <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
-          <span>▲ 魚缸背面（後景／過濾器側）</span>
-          <span>長度 {tank.lengthCm} cm</span>
+      {/* 上視圖互動格線畫布 */}
+      <div className="rounded-2xl border border-slate-700/80 bg-slate-950/90 p-3 select-none">
+        <div className="mb-1.5 flex justify-between text-[11px] text-slate-400">
+          <span>↑ 後景（缸背・過濾器與水妖精側）</span>
+          <span>
+            {tank.lengthCm} × {tank.widthCm} cm（每格約{' '}
+            {(tank.lengthCm / cols).toFixed(1)} × {(tank.widthCm / rows).toFixed(1)} cm）
+          </span>
         </div>
 
         <div
-          ref={gridRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          className="relative mx-auto w-full select-none touch-none overflow-hidden rounded-xl border-2 border-cyan-400/50 bg-[#0d1828]"
-          style={{
-            aspectRatio: `${tank.lengthCm} / ${tank.widthCm}`,
-            maxHeight: '340px',
-          }}
+          className="relative w-full overflow-hidden rounded-xl border border-cyan-500/35 bg-slate-950 touch-none"
+          style={{ aspectRatio: `${tank.lengthCm} / ${tank.widthCm}` }}
+          onPointerLeave={() => setHoverCell(null)}
         >
-          {/* 底層方格線 */}
+          {/* 16×10 格子底層（內部格線極淡化） */}
           <div
-            className="pointer-events-none absolute inset-0 grid"
+            className="grid h-full w-full"
             style={{
               gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
               gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
             }}
           >
-            {Array.from({ length: cols * rows }).map((_, idx) => (
-              <div key={idx} className="border-[0.5px] border-slate-700/40" />
-            ))}
-          </div>
+            {Array.from({ length: rows }).map((_, r) =>
+              Array.from({ length: cols }).map((__, c) => {
+                const cell = activeGrid[r]?.[c] ?? null;
+                const meta = cell ? SUBSTRATE_META[cell.materialId] : null;
+                const key = `${r},${c}`;
+                const isPreview = previewCellSet.has(key);
+                const previewBg =
+                  tool === 'eraser'
+                    ? 'rgba(244, 63, 94, 0.36)'
+                    : `${SUBSTRATE_META[paintMaterial].color}aa`;
 
-          {/* 已建立的底砂分區色塊 */}
-          {tank.substrates.map((zone, idx) => {
-            const meta = SUBSTRATE_META[zone.type];
-            const borderColor = ZONE_BORDER_COLORS[idx % ZONE_BORDER_COLORS.length];
-            const isSelected = zone.id === selectedZoneId;
-
-            return (
-              <div
-                key={zone.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedZoneId(zone.id);
-                }}
-                className="absolute transition-shadow cursor-pointer"
-                style={{
-                  left: `${(zone.col / cols) * 100}%`,
-                  top: `${(zone.row / rows) * 100}%`,
-                  width: `${(zone.colSpan / cols) * 100}%`,
-                  height: `${(zone.rowSpan / rows) * 100}%`,
-                  backgroundColor: `${meta.color}b8`,
-                  border: `2px dashed ${isSelected ? '#22d3ee' : borderColor}`,
-                  boxShadow: isSelected ? 'inset 0 0 0 2px rgba(34,211,238,0.45)' : 'none',
-                }}
-              >
-                <div
-                  data-zone-badge="true"
-                  className="m-1.5 inline-flex max-w-[92%] flex-col rounded-md bg-slate-950/80 px-2 py-1 text-[11px] leading-tight text-slate-100 backdrop-blur border border-white/10"
-                >
-                  <span className="truncate font-semibold">{zone.customName || meta.label}</span>
-                  <span className="text-[10px] text-cyan-300">
-                    {zone.type === 'bare' ? '裸缸 0 mm' : `厚度 ${Math.round(zone.depthCm * 10)} mm（${zone.depthCm} cm）`}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {/* 正在拖曳框選的即時預覽框 */}
-          {dragBox && (
-            <div
-              className="pointer-events-none absolute border-2 border-dashed border-cyan-300 bg-cyan-400/25 flex items-center justify-center"
-              style={{
-                left: `${(dragBox.col / cols) * 100}%`,
-                top: `${(dragBox.row / rows) * 100}%`,
-                width: `${(dragBox.colSpan / cols) * 100}%`,
-                height: `${(dragBox.rowSpan / rows) * 100}%`,
-              }}
-            >
-              <span className="rounded bg-slate-950/85 px-2 py-0.5 text-xs font-medium text-cyan-200">
-                {dragBox.colSpan}×{dragBox.rowSpan} 格（約{' '}
-                {((dragBox.colSpan / cols) * tank.lengthCm).toFixed(1)} ×{' '}
-                {((dragBox.rowSpan / rows) * tank.widthCm).toFixed(1)} cm）
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
-          <span>▼ 魚缸正面（觀賞面）</span>
-          <span>寬度（前後深度）{tank.widthCm} cm</span>
-        </div>
-      </div>
-
-      {/* 下方分區列表與選中分區編輯面板 */}
-      <div className="grid gap-3 md:grid-cols-2">
-        {/* 左：已建立分區清單 */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-            <span className="flex items-center gap-1.5">
-              <Layers className="h-3.5 w-3.5 text-cyan-400" />
-              底砂分區清單（後層覆蓋前層，共 {tank.substrates.length} 區）
-            </span>
-          </div>
-          {tank.substrates.length === 0 ? (
-            <p className="py-4 text-center text-xs text-slate-500">
-              尚未建立分區，請在上方方格中直接拖曳框選範圍
-            </p>
-          ) : (
-            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-              {tank.substrates.map((z) => {
-                const meta = SUBSTRATE_META[z.type];
-                const isSel = z.id === selectedZoneId;
                 return (
                   <div
-                    key={z.id}
-                    onClick={() => setSelectedZoneId(z.id)}
-                    className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-xs cursor-pointer transition ${
-                      isSel
-                        ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-100'
-                        : 'border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                    key={key}
+                    onPointerDown={(e) => handleCellPointerDown(r, c, e)}
+                    onPointerEnter={() => handleCellPointerEnter(r, c)}
+                    className={`relative border-[0.5px] border-white/[0.05] ${
+                      tool === 'select' ? 'cursor-pointer' : 'cursor-crosshair'
                     }`}
+                    style={{
+                      backgroundColor: meta ? meta.color : '#0b1420',
+                      backgroundImage: meta
+                        ? `radial-gradient(${meta.secondaryColor}55 1px, transparent 1px)`
+                        : 'radial-gradient(rgba(148,163,184,0.12) 1px, transparent 1px)',
+                      backgroundSize: '7px 7px',
+                    }}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="h-3.5 w-3.5 shrink-0 rounded border border-white/25"
-                        style={{ backgroundColor: meta.color }}
+                    {isPreview && (
+                      <div
+                        className="pointer-events-none absolute inset-0 ring-1 ring-inset ring-cyan-300/90"
+                        style={{ backgroundColor: previewBg }}
                       />
-                      <div className="truncate">
-                        <div className="font-medium truncate">{z.customName || meta.label}</div>
-                        <div className="text-[11px] text-slate-400">
-                          範圍 {z.colSpan}×{z.rowSpan} 格・高度 {Math.round(z.depthCm * 10)} mm
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteZone(z.id);
-                      }}
-                      className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
-                      title="刪除此分區"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    )}
                   </div>
                 );
-              })}
-            </div>
-          )}
+              })
+            )}
+          </div>
+
+          {/* 外輪廓虛線描邊層（每個連通分區僅繪製最外緣，L 形就畫出 L 形虛線框） */}
+          <svg
+            viewBox={`0 0 ${cols} ${rows}`}
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute inset-0 h-full w-full"
+          >
+            {regions.map((reg) => {
+              const isSelected = reg.id === selectedRegionId;
+              return (
+                <g key={reg.id}>
+                  {reg.outlineSegments.map((seg, idx) => (
+                    <line
+                      key={idx}
+                      x1={seg.x1}
+                      y1={seg.y1}
+                      x2={seg.x2}
+                      y2={seg.y2}
+                      stroke={isSelected ? '#22d3ee' : 'rgba(255, 255, 255, 0.78)'}
+                      strokeWidth={isSelected ? 0.11 : 0.065}
+                      strokeDasharray={isSelected ? '0.24 0.14' : '0.20 0.16'}
+                      strokeLinecap="round"
+                    />
+                  ))}
+                </g>
+              );
+            })}
+          </svg>
+
+          {/* 區域標籤層（永遠置於該區面積最寬敞的核心格 labelCell，點標籤可選中整區） */}
+          <div className="pointer-events-none absolute inset-0">
+            {regions.map((reg) => {
+              const meta = SUBSTRATE_META[reg.materialId];
+              const isSelected = reg.id === selectedRegionId;
+              const leftPct = ((reg.labelCell.col + 0.5) / cols) * 100;
+              const topPct = ((reg.labelCell.row + 0.5) / rows) * 100;
+              return (
+                <button
+                  key={reg.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedRegionId(reg.id);
+                  }}
+                  style={{
+                    left: `${leftPct}%`,
+                    top: `${topPct}%`,
+                    transform: 'translate(-50%, -50%)',
+                  }}
+                  className={`pointer-events-auto absolute max-w-[140px] truncate rounded-md px-2 py-0.5 text-[11px] font-bold shadow-md backdrop-blur-sm border transition ${
+                    isSelected
+                      ? 'bg-cyan-500/90 text-slate-950 border-white ring-2 ring-cyan-300/60'
+                      : 'bg-slate-950/75 text-white border-white/25 hover:bg-slate-900/95'
+                  }`}
+                >
+                  {meta.label.split('（')[0]} · {Math.round(reg.thickness * 10)}mm
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* 右：編輯選中分區 */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-          {selectedZone ? (
-            <div className="space-y-2.5 text-xs">
-              <div className="font-semibold text-cyan-200">編輯選中分區</div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-slate-400">底砂材質</span>
-                  <select
-                    value={selectedZone.type}
-                    onChange={(e) => {
-                      const nextType = e.target.value as SubstrateType;
-                      updateSelectedZone({
-                        type: nextType,
-                        customName: SUBSTRATE_META[nextType].label,
-                        depthCm: nextType === 'bare' ? 0 : selectedZone.depthCm || 1.0,
-                      });
-                    }}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                  >
-                    {(Object.keys(SUBSTRATE_META) as SubstrateType[]).map((t) => (
-                      <option key={t} value={t}>
-                        {SUBSTRATE_META[t].label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="space-y-1">
-                  <span className="text-slate-400">厚度（mm / 公分）</span>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="number"
-                      min={0}
-                      max={150}
-                      step={1}
-                      value={Math.round(selectedZone.depthCm * 10)}
-                      onChange={(e) =>
-                        updateSelectedZone({
-                          depthCm: Number((Math.max(0, Number(e.target.value)) / 10).toFixed(1)),
-                        })
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                    />
-                    <span className="shrink-0 text-slate-400">mm</span>
-                  </div>
-                </label>
-              </div>
-
-              <label className="block space-y-1">
-                <span className="text-slate-400">品牌／自訂名稱（例：Suisaku 水作 日本鼠魚專用川砂）</span>
-                <input
-                  type="text"
-                  value={selectedZone.customName}
-                  onChange={(e) => updateSelectedZone({ customName: e.target.value })}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                />
-              </label>
-
-              <div className="grid grid-cols-4 gap-1.5 pt-1">
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">起點欄</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={cols - 1}
-                    value={selectedZone.col}
-                    onChange={(e) => {
-                      const col = Math.max(0, Math.min(cols - 1, Number(e.target.value)));
-                      updateSelectedZone({ col, colSpan: Math.min(selectedZone.colSpan, cols - col) });
-                    }}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
-                  />
-                </label>
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">佔幾欄</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={cols - selectedZone.col}
-                    value={selectedZone.colSpan}
-                    onChange={(e) =>
-                      updateSelectedZone({
-                        colSpan: Math.max(1, Math.min(cols - selectedZone.col, Number(e.target.value))),
-                      })
-                    }
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
-                  />
-                </label>
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">起點列</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={rows - 1}
-                    value={selectedZone.row}
-                    onChange={(e) => {
-                      const row = Math.max(0, Math.min(rows - 1, Number(e.target.value)));
-                      updateSelectedZone({ row, rowSpan: Math.min(selectedZone.rowSpan, rows - row) });
-                    }}
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
-                  />
-                </label>
-                <label className="space-y-0.5">
-                  <span className="text-[10px] text-slate-400">佔幾列</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={rows - selectedZone.row}
-                    value={selectedZone.rowSpan}
-                    onChange={(e) =>
-                      updateSelectedZone({
-                        rowSpan: Math.max(1, Math.min(rows - selectedZone.row, Number(e.target.value))),
-                      })
-                    }
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
-                  />
-                </label>
-              </div>
-            </div>
-          ) : (
-            <div className="flex h-full items-center justify-center py-8 text-xs text-slate-500">
-              點選任一底砂分區，或於上方畫布拖曳框選建立新分區
-            </div>
-          )}
+        <div className="mt-1.5 flex justify-between text-[11px] text-slate-400">
+          <span>↓ 前景（觀賞面玻璃）</span>
+          <span>
+            已計算 {regions.length} 個連通分區
+            {bareStats.bareCells > 0 ? ` · 裸缸 ${bareStats.bareCells} 格（${bareStats.bareAreaCm2} cm²）` : ''}
+          </span>
         </div>
       </div>
+
+      {/* 即時計算出來的分區清單（顯示材質、厚度、格數、面積，無起點欄列） */}
+      <div className="space-y-2">
+        <div className="text-xs font-semibold text-slate-300">
+          連通分區清單（點選任一分區可整區修改材質、厚度或品牌名稱）
+        </div>
+        {regions.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-700 bg-slate-900/40 px-4 py-3 text-xs text-slate-400">
+            目前為全裸缸，請使用上方「筆刷」、「矩形」或「油漆桶」工具繪製底砂分區。
+          </div>
+        ) : (
+          <div className="grid gap-2 sm:grid-cols-2">
+            {regions.map((reg, idx) => {
+              const meta = SUBSTRATE_META[reg.materialId];
+              const isSelected = reg.id === selectedRegionId;
+              return (
+                <button
+                  key={reg.id}
+                  type="button"
+                  onClick={() => setSelectedRegionId(reg.id)}
+                  className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 text-left text-xs transition ${
+                    isSelected
+                      ? 'border-cyan-400 bg-cyan-500/15 shadow-sm shadow-cyan-500/20'
+                      : 'border-slate-800 bg-slate-900/70 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="h-5 w-5 shrink-0 rounded-md border border-white/25"
+                      style={{ backgroundColor: meta.color }}
+                    />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-slate-100 truncate">
+                        分區 #{idx + 1} · {meta.label}
+                      </div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        {reg.customName || '未填寫品牌'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right">
+                    <div className="font-semibold text-cyan-300">
+                      {reg.thickness} cm（{Math.round(reg.thickness * 10)} mm）
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {reg.cellCount} 格 · {reg.areaCm2} cm²（{reg.ratioPercent}%）
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 整區屬性編輯面板 */}
+      {selectedRegion && (
+        <div className="rounded-2xl border border-cyan-500/35 bg-slate-900/90 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-cyan-300">
+              整區編輯：{SUBSTRATE_META[selectedRegion.materialId].label}（共 {selectedRegion.cellCount}{' '}
+              格 / {selectedRegion.areaCm2} cm²）
+            </span>
+            <button
+              type="button"
+              onClick={clearSelectedRegion}
+              className="inline-flex items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/25 border border-rose-500/30 transition"
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              清回裸缸
+            </button>
+          </div>
+
+          <div className="grid gap-2.5 sm:grid-cols-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-slate-400">整區底砂材質</span>
+              <select
+                value={selectedRegion.materialId}
+                onChange={(e) => {
+                  const nextMat = e.target.value as PaintableSubstrateType;
+                  updateSelectedRegion({
+                    materialId: nextMat,
+                    customName: DEFAULT_BRAND_BY_MATERIAL[nextMat],
+                  });
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                {PAINTABLE_MATERIALS.map((k) => (
+                  <option key={k} value={k}>
+                    {SUBSTRATE_META[k].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-slate-400">整區厚度 (cm，10mm = 1.0)</span>
+              <input
+                type="number"
+                min={0.1}
+                max={12}
+                step={0.1}
+                value={selectedRegion.thickness}
+                onChange={(e) =>
+                  updateSelectedRegion({ thickness: Math.max(0.1, Number(e.target.value) || 0.1) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-slate-400">品牌／自訂名稱</span>
+              <input
+                type="text"
+                value={selectedRegion.customName}
+                onChange={(e) => updateSelectedRegion({ customName: e.target.value })}
+                placeholder="例：Suisaku 日本鼠魚專用川砂"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              />
+            </label>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

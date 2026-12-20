@@ -539,42 +539,94 @@ export function createBlendedSubstrateTopTextures(
     smoothNoise(x * 2.1 + 13.7, y * 2.1 + 7.3) * 0.3 +
     smoothNoise(x * 4.7 + 31.1, y * 4.7 + 19.9) * 0.15;
 
-  const fallbackType = uniqueTypes[0] || 'cory_river_sand';
+  const smoothstep01 = (t: number) => {
+    const k = Math.max(0, Math.min(1, t));
+    return k * k * (3 - 2 * k);
+  };
+
+  // 預先為每種出現的材質準備顏色與凹凸查表
+  const sampleMaterialPixel = (
+    matType: SubstrateType | null,
+    u: number,
+    v: number
+  ): [number, number, number, number] => {
+    if (!matType) {
+      // 裸缸深色玻璃底面
+      return [18, 32, 43, 128];
+    }
+    const density = matType === 'cory_river_sand' || matType === 'white_sand' ? 2.1 : 1.7;
+    const tx = Math.floor((((u * density) % 1) + 1) % 1 * tileSize) % tileSize;
+    const ty = Math.floor((((v * density) % 1) + 1) % 1 * tileSize) % tileSize;
+    const tIdx = (ty * tileSize + tx) * 4;
+    const cData = sourceColor.get(matType);
+    const bData = sourceBump.get(matType);
+    if (!cData || !bData) return [18, 32, 43, 128];
+    return [cData[tIdx], cData[tIdx + 1], cData[tIdx + 2], bData[tIdx]];
+  };
 
   for (let py = 0; py < height; py++) {
     const v = py / height;
     for (let px = 0; px < width; px++) {
       const u = px / width;
 
-      // 多頻雜訊扭曲取樣座標（大波浪＋中波浪＋細砂粒飛散），製造交界處不均勻互蓋效果
-      const warpX = (fbm(u * 10, v * 8) - 0.5) * 0.11 + (hash2(px * 0.5, py * 0.5) - 0.5) * 0.025;
-      const warpY = (fbm(u * 9 + 5.2, v * 11 + 3.4) - 0.5) * 0.08 + (hash2(px * 0.5 + 9, py * 0.5 + 4) - 0.5) * 0.02;
+      // 多頻雜訊擾動（±0.45 格寬的有機波浪＋微細砂粒飛散），消除生硬直線接縫
+      const warpCol =
+        (fbm(u * 10, v * 8) - 0.5) * 0.92 + (hash2(px * 0.6, py * 0.6) - 0.5) * 0.28;
+      const warpRow =
+        (fbm(u * 9 + 5.2, v * 11 + 3.4) - 0.5) * 0.82 +
+        (hash2(px * 0.6 + 9, py * 0.6 + 4) - 0.5) * 0.24;
 
-      const su = Math.max(0, Math.min(0.999, u + warpX));
-      const sv = Math.max(0, Math.min(0.999, v + warpY));
-      const col = Math.floor(su * gridCols);
-      const row = Math.floor(sv * gridRows);
-      const chosen = cellGrid[row * gridCols + col]?.type ?? fallbackType;
+      // 連續格子中心座標，對周圍 2×2 鄰格做 1 格寬平滑雙線性混合過渡
+      const gx = u * gridCols - 0.5 + warpCol;
+      const gy = v * gridRows - 0.5 + warpRow;
 
-      // 從該底砂高解析度貼圖平鋪取樣
-      const density = chosen === 'cory_river_sand' || chosen === 'white_sand' ? 2.1 : 1.7;
-      const tx = Math.floor(((u * density) % 1) * tileSize);
-      const ty = Math.floor(((v * density) % 1) * tileSize);
-      const tIdx = (ty * tileSize + tx) * 4;
+      const c0 = Math.max(0, Math.min(gridCols - 1, Math.floor(gx)));
+      const c1 = Math.max(0, Math.min(gridCols - 1, c0 + 1));
+      const r0 = Math.max(0, Math.min(gridRows - 1, Math.floor(gy)));
+      const r1 = Math.max(0, Math.min(gridRows - 1, r0 + 1));
+
+      const fx = smoothstep01(gx - Math.floor(gx));
+      const fy = smoothstep01(gy - Math.floor(gy));
+
+      const t00 = cellGrid[r0 * gridCols + c0]?.type ?? null;
+      const t10 = cellGrid[r0 * gridCols + c1]?.type ?? null;
+      const t01 = cellGrid[r1 * gridCols + c0]?.type ?? null;
+      const t11 = cellGrid[r1 * gridCols + c1]?.type ?? null;
+
       const oIdx = (py * width + px) * 4;
 
-      const cData = sourceColor.get(chosen)!;
-      const bData = sourceBump.get(chosen)!;
+      // 若 4 個鄰格同材質則走快速路徑
+      if (t00 === t10 && t00 === t01 && t00 === t11) {
+        const [r, g, b, bump] = sampleMaterialPixel(t00, u, v);
+        outImg.data[oIdx] = r;
+        outImg.data[oIdx + 1] = g;
+        outImg.data[oIdx + 2] = b;
+        outImg.data[oIdx + 3] = 255;
+        outBimg.data[oIdx] = bump;
+        outBimg.data[oIdx + 1] = bump;
+        outBimg.data[oIdx + 2] = bump;
+        outBimg.data[oIdx + 3] = 255;
+      } else {
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+        const p00 = sampleMaterialPixel(t00, u, v);
+        const p10 = sampleMaterialPixel(t10, u, v);
+        const p01 = sampleMaterialPixel(t01, u, v);
+        const p11 = sampleMaterialPixel(t11, u, v);
 
-      outImg.data[oIdx] = cData[tIdx];
-      outImg.data[oIdx + 1] = cData[tIdx + 1];
-      outImg.data[oIdx + 2] = cData[tIdx + 2];
-      outImg.data[oIdx + 3] = 255;
+        outImg.data[oIdx] = Math.round(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11);
+        outImg.data[oIdx + 1] = Math.round(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11);
+        outImg.data[oIdx + 2] = Math.round(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
+        outImg.data[oIdx + 3] = 255;
 
-      outBimg.data[oIdx] = bData[tIdx];
-      outBimg.data[oIdx + 1] = bData[tIdx + 1];
-      outBimg.data[oIdx + 2] = bData[tIdx + 2];
-      outBimg.data[oIdx + 3] = 255;
+        const bump = Math.round(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11);
+        outBimg.data[oIdx] = bump;
+        outBimg.data[oIdx + 1] = bump;
+        outBimg.data[oIdx + 2] = bump;
+        outBimg.data[oIdx + 3] = 255;
+      }
     }
   }
 

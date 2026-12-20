@@ -1,4 +1,5 @@
 import type { LightingSlot, SubstrateType, TankProject } from '../types/aquarium';
+import { getTankSubstrateGrid } from './substrateGrid';
 
 export const SUBSTRATE_META: Record<
   SubstrateType,
@@ -64,26 +65,20 @@ export function calculateTankVolumes(tank: TankProject) {
   // 外部尺寸估算滿水容量
   const grossLiters = (tank.lengthCm * tank.widthCm * tank.heightCm) / 1000;
 
-  // 依照上視圖方格精算每一格底砂厚度（後覆蓋前）
-  const cols = tank.substrateGridCols || 16;
-  const rows = tank.substrateGridRows || 10;
-  const cellDepths = new Array<number>(cols * rows).fill(0);
-
-  for (const z of tank.substrates) {
-    const depth = z.type === 'bare' ? 0 : Math.max(0, z.depthCm);
-    const rStart = Math.max(0, Math.min(rows, z.row ?? 0));
-    const rEnd = Math.max(rStart, Math.min(rows, (z.row ?? 0) + (z.rowSpan ?? rows)));
-    const cStart = Math.max(0, Math.min(cols, z.col ?? 0));
-    const cEnd = Math.max(cStart, Math.min(cols, (z.col ?? 0) + (z.colSpan ?? cols)));
-    for (let r = rStart; r < rEnd; r++) {
-      for (let c = cStart; c < cEnd; c++) {
-        cellDepths[r * cols + c] = depth;
+  // 依照新版 16×10 格子地圖精算每一格底砂厚度（無格子地圖時自動遷移舊版矩形）
+  const grid = getTankSubstrateGrid(tank);
+  let totalCells = 0;
+  let totalDepth = 0;
+  for (let r = 0; r < grid.length; r++) {
+    for (let c = 0; c < grid[r].length; c++) {
+      totalCells++;
+      const cell = grid[r][c];
+      if (cell && cell.thickness > 0) {
+        totalDepth += cell.thickness;
       }
     }
   }
-
-  const totalDepth = cellDepths.reduce((acc, d) => acc + d, 0);
-  const avgSubstrateDepthCm = cellDepths.length > 0 ? totalDepth / cellDepths.length : 0;
+  const avgSubstrateDepthCm = totalCells > 0 ? totalDepth / totalCells : 0;
 
   const effectiveWaterHeightCm = Math.max(
     1,

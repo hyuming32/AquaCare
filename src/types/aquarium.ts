@@ -17,12 +17,22 @@ export interface SubstrateZone {
   customName: string; // 例如：Suisaku 水作 日本鼠魚專用川砂
   depthCm: number; // 公分（例如 10mm = 1.0cm）
   ratioPercent: number; // 佔總底面積比例 (0-100)，供摘要顯示
-  // 上視圖方格座標（0-based，col 由左至右，row 由後至前）
+  // 舊版矩形上視圖座標（僅供舊資料向後相容遷移使用）
   col: number;
   row: number;
   colSpan: number;
   rowSpan: number;
 }
+
+/** 單一底砂格子的資料（null 代表裸缸無底砂） */
+export interface SubstrateCell {
+  materialId: Exclude<SubstrateType, 'bare'>;
+  thickness: number; // 底砂厚度（公分，例如 1.0 cm）
+  customName?: string; // 品牌或自訂名稱（例如：Suisaku 水作 日本鼠魚專用川砂）
+}
+
+/** 16×10 二維格子地圖：[row][col]，null 代表裸缸 */
+export type SubstrateGrid = (SubstrateCell | null)[][];
 
 export interface LightingSlot {
   id: string;
@@ -43,7 +53,8 @@ export interface TankProject {
   setupDate: string; // YYYY-MM-DD
   substrateGridCols: number; // 上視圖橫向格數（預設 16）
   substrateGridRows: number; // 上視圖縱向格數（預設 10）
-  substrates: SubstrateZone[];
+  substrateGrid?: SubstrateGrid; // 新版二維格子地圖（優先使用）
+  substrates: SubstrateZone[]; // 舊版矩形分區（保留作資料遷移與向下相容）
   lightingSchedule: LightingSlot[];
   feedPresets: string[]; // 常用飼料名稱
   notes?: string;

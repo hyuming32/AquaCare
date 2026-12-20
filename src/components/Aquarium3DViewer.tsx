@@ -32,6 +32,7 @@ import type {
   TankProject,
 } from '../types/aquarium';
 import { calculateTankVolumes } from '../utils/calculations';
+import { getTankSubstrateGrid } from '../utils/substrateGrid';
 import {
   createBlendedSubstrateSkirtTextures,
   createBlendedSubstrateTopTextures,
@@ -555,25 +556,23 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     edgeLines.position.copy(glassMesh.position);
     mainRoot.add(edgeLines);
 
-    // 分區底砂（按實拍比例：左美國矽砂 31% + 右水作鼠魚川砂 69%）
-    const gridCols = tank.substrateGridCols || 16;
-    const gridRows = tank.substrateGridRows || 10;
+    // 依新版 16×10 格子地圖建構分區底砂（支援 L 形等任意不規則形狀與 1 格寬自然混合過渡）
+    const tankGrid2D = getTankSubstrateGrid(tank);
+    const gridRows = tankGrid2D.length || tank.substrateGridRows || 10;
+    const gridCols = tankGrid2D[0]?.length || tank.substrateGridCols || 16;
     const cellW = innerL / gridCols;
     const cellD = innerW / gridRows;
     const cellGrid: Array<{ type: SubstrateType; depthCm: number } | null> = new Array(
       gridCols * gridRows
     ).fill(null);
 
-    for (const z of tank.substrates) {
-      const rStart = Math.max(0, Math.min(gridRows, z.row ?? 0));
-      const rEnd = Math.max(rStart, Math.min(gridRows, (z.row ?? 0) + (z.rowSpan ?? gridRows)));
-      const cStart = Math.max(0, Math.min(gridCols, z.col ?? 0));
-      const cEnd = Math.max(cStart, Math.min(gridCols, (z.col ?? 0) + (z.colSpan ?? gridCols)));
-      for (let r = rStart; r < rEnd; r++) {
-        for (let c = cStart; c < cEnd; c++) {
-          cellGrid[r * gridCols + c] =
-            z.type === 'bare' || z.depthCm <= 0 ? null : { type: z.type, depthCm: z.depthCm };
-        }
+    for (let r = 0; r < gridRows; r++) {
+      for (let c = 0; c < gridCols; c++) {
+        const cell = tankGrid2D[r]?.[c] ?? null;
+        cellGrid[r * gridCols + c] =
+          cell && cell.thickness > 0
+            ? { type: cell.materialId, depthCm: cell.thickness }
+            : null;
       }
     }
 
@@ -587,13 +586,37 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
     }
 
-    const getSurfaceYAt = (wx: number, wz: number) => {
-      const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
-      const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
-      const cell = cellGrid[row * gridCols + col];
+    // 1 格寬平滑雙線性高度內插，確保不同厚度與裸缸交界柔和無直角斷崖
+    const getCellHeight = (r: number, c: number) => {
+      const cell = cellGrid[r * gridCols + c];
       if (!cell) return 0.015;
-      const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
-      return subH + 0.012 + sampleSubstrateRipple(wx, wz, cell.type);
+      return Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S)) + 0.012;
+    };
+    const getSurfaceYAt = (wx: number, wz: number) => {
+      const gx = ((wx + innerL / 2) / innerL) * gridCols - 0.5;
+      const gz = ((wz + innerW / 2) / innerW) * gridRows - 0.5;
+      const c0 = Math.max(0, Math.min(gridCols - 1, Math.floor(gx)));
+      const c1 = Math.max(0, Math.min(gridCols - 1, c0 + 1));
+      const r0 = Math.max(0, Math.min(gridRows - 1, Math.floor(gz)));
+      const r1 = Math.max(0, Math.min(gridRows - 1, r0 + 1));
+      const tx = THREE.MathUtils.smoothstep(gx - Math.floor(gx), 0, 1);
+      const tz = THREE.MathUtils.smoothstep(gz - Math.floor(gz), 0, 1);
+
+      const h00 = getCellHeight(r0, c0);
+      const h10 = getCellHeight(r0, c1);
+      const h01 = getCellHeight(r1, c0);
+      const h11 = getCellHeight(r1, c1);
+      const baseH =
+        h00 * (1 - tx) * (1 - tz) +
+        h10 * tx * (1 - tz) +
+        h01 * (1 - tx) * tz +
+        h11 * tx * tz;
+
+      const centerCol = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
+      const centerRow = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
+      const centerCell = cellGrid[centerRow * gridCols + centerCol];
+      if (!centerCell && baseH <= 0.02) return 0.015;
+      return baseH + sampleSubstrateRipple(wx, wz, centerCell?.type ?? 'cory_river_sand');
     };
 
     // 單一無縫 3D 底砂實體（高精起伏頂面＋貼齊弧形/直角玻璃的四周剖面側裙，零重疊穿插、零凸出邊角）
@@ -1222,26 +1245,28 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       cEdges.position.copy(cGlass.position);
       compRoot.add(cEdges);
 
-      const cCols = cTank.substrateGridCols || 12;
-      const cRows = cTank.substrateGridRows || 8;
+      const cGrid2D = getTankSubstrateGrid(cTank);
+      const cRows = cGrid2D.length || cTank.substrateGridRows || 8;
+      const cCols = cGrid2D[0]?.length || cTank.substrateGridCols || 12;
       const cCellW = cInnerL / cCols;
       const cCellD = cInnerW / cRows;
       let cMaxSubH = 0.02;
-      for (const z of cTank.substrates) {
-        if (z.type === 'bare' || z.depthCm <= 0) continue;
-        const subH = Math.max(0.05, Math.min(compH * 0.45, z.depthCm * S));
-        cMaxSubH = Math.max(cMaxSubH, subH);
-        const segL = cCellW * (z.colSpan ?? cCols);
-        const segD = cCellD * (z.rowSpan ?? cRows);
-        const px = -cInnerL / 2 + cCellW * (z.col ?? 0) + segL / 2;
-        const pz = -cInnerW / 2 + cCellD * (z.row ?? 0) + segD / 2;
-        const m = new THREE.Mesh(
-          createTiledSubstrateBox(segL, subH, segD, px, pz, z.type),
-          getSubMat(z.type)
-        );
-        m.position.set(px, subH / 2 + 0.01, pz);
-        m.receiveShadow = true;
-        compRoot.add(m);
+      for (let r = 0; r < cRows; r++) {
+        for (let c = 0; c < cCols; c++) {
+          const cell = cGrid2D[r]?.[c];
+          if (!cell || cell.thickness <= 0) continue;
+          const subH = Math.max(0.05, Math.min(compH * 0.45, cell.thickness * S));
+          cMaxSubH = Math.max(cMaxSubH, subH);
+          const px = -cInnerL / 2 + cCellW * (c + 0.5);
+          const pz = -cInnerW / 2 + cCellD * (r + 0.5);
+          const m = new THREE.Mesh(
+            createTiledSubstrateBox(cCellW, subH, cCellD, px, pz, cell.materialId),
+            getSubMat(cell.materialId)
+          );
+          m.position.set(px, subH / 2 + 0.01, pz);
+          m.receiveShadow = true;
+          compRoot.add(m);
+        }
       }
 
       const cWaterTopY = Math.max(cMaxSubH + 0.15, compH - (cTank.waterMarginCm ?? 2) * S);

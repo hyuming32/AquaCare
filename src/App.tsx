@@ -34,7 +34,7 @@ import type {
   LogType,
   PhotoRecord,
   PlantItem,
-  SubstrateZone,
+  SubstrateGrid,
   TankProject,
 } from './types/aquarium';
 import { loadSnapshot, resetToSeedData, saveSnapshot } from './db/aquariumDb';
@@ -169,11 +169,11 @@ export default function App() {
   const wcDays = daysSince(lastWaterChange?.timestamp);
   const filterDays = daysSince(lastFilterClean?.timestamp);
 
-  // 更新底砂分區
-  const handleSubstratesChange = (zones: SubstrateZone[]) => {
+  // 更新新版 16×10 底砂格子地圖
+  const handleSubstrateGridChange = (grid: SubstrateGrid) => {
     commitDb((prev) => ({
       ...prev,
-      tanks: prev.tanks.map((t) => (t.id === currentTank.id ? { ...t, substrates: zones } : t)),
+      tanks: prev.tanks.map((t) => (t.id === currentTank.id ? { ...t, substrateGrid: grid } : t)),
     }));
   };
 
@@ -526,7 +526,7 @@ export default function App() {
             <div className="rounded-2xl border border-cyan-500/20 bg-slate-900/50 p-4">
               <SubstrateGridEditor
                 tank={currentTank}
-                onChangeSubstrates={handleSubstratesChange}
+                onChangeGrid={handleSubstrateGridChange}
               />
             </div>
           )}
@@ -697,7 +697,7 @@ export default function App() {
             <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
               <SubstrateGridEditor
                 tank={currentTank}
-                onChangeSubstrates={handleSubstratesChange}
+                onChangeGrid={handleSubstrateGridChange}
               />
             </div>
           )}

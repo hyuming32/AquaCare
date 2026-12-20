@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { AquariumDatabaseSnapshot } from '../types/aquarium';
 import { SEED_DATA } from '../data/seedData';
+import { migrateZonesToGrid } from '../utils/substrateGrid';
 
 const DB_NAME = 'aquarium-care-db';
 const DB_VERSION = 1;
@@ -94,6 +95,19 @@ export async function loadSnapshot(): Promise<AquariumDatabaseSnapshot> {
       return { ...ph, dataUrl: `${import.meta.env.BASE_URL}seed-main-tank.jpg` };
     }
     return ph;
+  });
+
+  saved.tanks = (saved.tanks || []).map((tank) => {
+    if (tank.substrateGrid && tank.substrateGrid.length > 0) return tank;
+    migrated = true;
+    const cols = tank.substrateGridCols || 16;
+    const rows = tank.substrateGridRows || 10;
+    return {
+      ...tank,
+      substrateGridCols: cols,
+      substrateGridRows: rows,
+      substrateGrid: migrateZonesToGrid(tank.substrates, cols, rows),
+    };
   });
 
   if (migrated) {
