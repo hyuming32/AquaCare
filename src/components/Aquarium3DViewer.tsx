@@ -463,8 +463,39 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     mainRoot.position.set(mainOffsetX, 0, 0);
     scene.add(mainRoot);
 
+    // 計算與玻璃缸體一致的圓弧角半徑（供防滑墊、玻璃、底砂、水體、水面、彎月線與焦散共用）
+    const glassCornerR = Math.min(L, W) * 0.16;
+    const innerCornerR = Math.max(0.02, glassCornerR - 0.03);
+    const waterL = innerL - 0.01;
+    const waterW = innerW - 0.01;
+
+    // 將 (x, z) 座標收進彎角缸前方 (+Z) 左右圓弧邊界內，確保底砂與焦散絕不凸出弧形玻璃
+    const clampToCurvedFront = (x: number, z: number, halfL: number, halfW: number, r: number) => {
+      if (tank.shape !== 'curved') return { x, z, inside: true };
+      const cx = halfL - r;
+      const cz = halfW - r;
+      if (z > cz && Math.abs(x) > cx) {
+        const sx = Math.sign(x);
+        const dx = Math.abs(x) - cx;
+        const dz = z - cz;
+        const dist = Math.hypot(dx, dz);
+        if (dist > r && dist > 0.0001) {
+          return {
+            x: sx * (cx + (dx / dist) * r),
+            z: cz + (dz / dist) * r,
+            inside: false,
+          };
+        }
+      }
+      return { x, z, inside: true };
+    };
+
+    const matGeo =
+      tank.shape === 'curved'
+        ? createCurvedTankGeometry(L + 0.04, 0.03, W + 0.04, glassCornerR + 0.02)
+        : new THREE.BoxGeometry(L + 0.04, 0.03, W + 0.04);
     const matMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(L + 0.04, 0.03, W + 0.04),
+      matGeo,
       new THREE.MeshPhysicalMaterial({ color: '#0f172a', roughness: 0.9 })
     );
     matMesh.position.set(0, -0.005, 0);
@@ -541,57 +572,32 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
     let maxSubH = 0.02;
     for (let r = 0; r < gridRows; r++) {
-      let c = 0;
-      while (c < gridCols) {
+      for (let c = 0; c < gridCols; c++) {
         const cell = cellGrid[r * gridCols + c];
-        if (!cell) {
-          c++;
-          continue;
-        }
-        let span = 1;
-        while (c + span < gridCols) {
-          const next = cellGrid[r * gridCols + (c + span)];
-          if (next && next.type === cell.type && Math.abs(next.depthCm - cell.depthCm) < 0.01) span++;
-          else break;
-        }
+        if (!cell) continue;
         const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
         maxSubH = Math.max(maxSubH, subH);
-        const segL = cellW * span;
-        const posX = -innerL / 2 + cellW * c + segL / 2;
-        const posZ = -innerW / 2 + cellD * r + cellD / 2;
-
-        const subMesh = new THREE.Mesh(
-          createTiledSubstrateBox(segL, subH, cellD, posX, posZ, cell.type),
-          getSubMat(cell.type)
-        );
-        subMesh.position.set(posX, subH / 2 + 0.01, posZ);
-        subMesh.receiveShadow = true;
-        mainRoot.add(subMesh);
-        c += span;
       }
     }
 
-    // 單張「自然不規則混砂交界」高解析度起伏頂面層（蓋掉底層分區格子交界的直線切線，與實拍圖一致）
+    const getSurfaceYAt = (wx: number, wz: number) => {
+      const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
+      const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
+      const cell = cellGrid[row * gridCols + col];
+      if (!cell) return 0.015;
+      const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
+      return subH + 0.012 + sampleSubstrateRipple(wx, wz, cell.type);
+    };
+
+    // 單一無縫 3D 底砂實體（高精起伏頂面＋貼齊弧形/直角玻璃的四周剖面側裙，零重疊穿插、零凸出邊角）
     const hasAnySubstrate = cellGrid.some((c) => Boolean(c));
+    const subL = innerL - 0.008;
+    const subW = innerW - 0.008;
+    const subR = Math.max(0.02, innerCornerR - 0.004);
+
     if (hasAnySubstrate) {
       const blendedTop = createBlendedSubstrateTopTextures(cellGrid, gridCols, gridRows);
       texturesToDispose.push(blendedTop.map, blendedTop.bumpMap);
-
-      const topGeo = new THREE.PlaneGeometry(innerL, innerW, 48, 30);
-      topGeo.rotateX(-Math.PI / 2);
-      const tPos = topGeo.attributes.position;
-      for (let i = 0; i < tPos.count; i++) {
-        const wx = tPos.getX(i);
-        const wz = tPos.getZ(i);
-        const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
-        const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
-        const cell = cellGrid[row * gridCols + col];
-        if (!cell) continue;
-        const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
-        tPos.setY(i, subH + 0.012 + sampleSubstrateRipple(wx, wz, cell.type));
-      }
-      tPos.needsUpdate = true;
-      topGeo.computeVertexNormals();
 
       const topMat = new THREE.MeshPhysicalMaterial({
         map: blendedTop.map,
@@ -600,12 +606,74 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         roughness: 0.9,
         metalness: 0.0,
       });
-      const topOverlay = new THREE.Mesh(topGeo, topMat);
-      topOverlay.receiveShadow = true;
-      mainRoot.add(topOverlay);
+
+      // 1) 起伏頂面（彎角缸頂點收進前方圓弧邊界內）
+      const topGeo = new THREE.PlaneGeometry(subL, subW, 56, 36);
+      topGeo.rotateX(-Math.PI / 2);
+      const tPos = topGeo.attributes.position;
+      const tUv = topGeo.attributes.uv;
+      for (let i = 0; i < tPos.count; i++) {
+        const clamped = clampToCurvedFront(tPos.getX(i), tPos.getZ(i), subL / 2, subW / 2, subR);
+        const sy = getSurfaceYAt(clamped.x, clamped.z);
+        tPos.setXYZ(i, clamped.x, sy, clamped.z);
+        tUv.setXY(i, (clamped.x + subL / 2) / subL, 1 - (clamped.z + subW / 2) / subW);
+      }
+      tPos.needsUpdate = true;
+      tUv.needsUpdate = true;
+      topGeo.computeVertexNormals();
+
+      const topMesh = new THREE.Mesh(topGeo, topMat);
+      topMesh.receiveShadow = true;
+      mainRoot.add(topMesh);
+
+      // 2) 四周貼玻璃剖面側裙（從缸底 y=0.01 精準連到起伏頂面）
+      const perimeterPts: Array<{ x: number; z: number }> = [];
+      if (tank.shape === 'curved') {
+        const pts2d = createCurvedTankShape(subL, subW, subR).getPoints(20);
+        for (const p of pts2d) perimeterPts.push({ x: p.x, z: -p.y });
+      } else {
+        const segs = 24;
+        for (let i = 0; i < segs; i++) perimeterPts.push({ x: -subL / 2 + (subL * i) / segs, z: -subW / 2 });
+        for (let i = 0; i < segs; i++) perimeterPts.push({ x: subL / 2, z: -subW / 2 + (subW * i) / segs });
+        for (let i = 0; i < segs; i++) perimeterPts.push({ x: subL / 2 - (subL * i) / segs, z: subW / 2 });
+        for (let i = 0; i < segs; i++) perimeterPts.push({ x: -subL / 2, z: subW / 2 - (subW * i) / segs });
+      }
+      if (perimeterPts.length > 2) {
+        perimeterPts.push(perimeterPts[0]);
+        const sPos: number[] = [];
+        const sUv: number[] = [];
+        const sIdx: number[] = [];
+        for (let i = 0; i < perimeterPts.length; i++) {
+          const pt = perimeterPts[i];
+          const topY = getSurfaceYAt(pt.x, pt.z);
+          const u = (pt.x + subL / 2) / subL;
+          const v = 1 - (pt.z + subW / 2) / subW;
+          sPos.push(pt.x, 0.01, pt.z);
+          sUv.push(u, Math.max(0.02, v * 0.96));
+          sPos.push(pt.x, topY, pt.z);
+          sUv.push(u, v);
+          if (i < perimeterPts.length - 1) {
+            const a = i * 2;
+            const b = i * 2 + 1;
+            const c = (i + 1) * 2;
+            const d = (i + 1) * 2 + 1;
+            sIdx.push(a, b, d, a, d, c);
+          }
+        }
+        const skirtGeo = new THREE.BufferGeometry();
+        skirtGeo.setAttribute('position', new THREE.Float32BufferAttribute(sPos, 3));
+        skirtGeo.setAttribute('uv', new THREE.Float32BufferAttribute(sUv, 2));
+        skirtGeo.setIndex(sIdx);
+        skirtGeo.computeVertexNormals();
+        const skirtMat = topMat.clone();
+        skirtMat.side = THREE.DoubleSide;
+        const skirtMesh = new THREE.Mesh(skirtGeo, skirtMat);
+        skirtMesh.receiveShadow = true;
+        mainRoot.add(skirtMesh);
+      }
     }
 
-    // 僅在粗砂區（美國矽砂／大磯砂／黑土）灑上極細微真實比例顆粒；細川砂／白細砂保持純淨平滑砂面，不放石頭
+    // 僅在粗砂區（美國矽砂／大磯砂／黑土）灑上極細微真實比例顆粒；細川砂保持純淨平滑砂面，且不超出彎角圓弧
     const pebbleEntries: Array<{
       x: number;
       y: number;
@@ -630,11 +698,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       for (let c = 0; c < gridCols; c++) {
         const cell = cellGrid[r * gridCols + c];
         if (!cell) continue;
-        // 細川砂／白細砂不放任何 3D 石頭顆粒
         const isFineSand = cell.type === 'cory_river_sand' || cell.type === 'white_sand';
         if (isFineSand) continue;
 
-        const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
         const isCoarse = cell.type === 'american_silica' || cell.type === 'oiso_gravel';
         const countPerCell = isCoarse ? 14 : 6;
         const palette = isCoarse ? silicaPalette : soilPalette;
@@ -642,8 +708,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         for (let k = 0; k < countPerCell; k++) {
           const px = -innerL / 2 + (c + rand()) * cellW;
           const pz = -innerW / 2 + (r + rand()) * cellD;
-          const surfaceY = subH + 0.01 + sampleSubstrateRipple(px, pz, cell.type);
-          // 依真實 1~2mm 美國矽砂比例微縮（約為原先的 1/4 大小）
+          const check = clampToCurvedFront(px, pz, subL / 2 - 0.02, subW / 2 - 0.02, subR);
+          if (!check.inside) continue;
+          const surfaceY = getSurfaceYAt(px, pz);
           const sizeBase = isCoarse ? 0.0055 + rand() * 0.005 : 0.007 + rand() * 0.005;
 
           pebbleEntries.push({
@@ -686,78 +753,53 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       mainRoot.add(pebbleMesh);
     }
 
-    // 計算與玻璃缸體一致的圓弧內角半徑（確保水體、水面、彎月線、焦散都貼合弧形前玻璃）
-    const glassCornerR = Math.min(L, W) * 0.16;
-    const innerCornerR = Math.max(0.02, glassCornerR - 0.03);
-    const waterL = innerL - 0.01;
-    const waterW = innerW - 0.01;
-
-    // GLSL 真焦散光網動畫：與底砂共用同一套 3D 高度場起伏，避免平鋪切穿底砂造成「小水攤」錯覺
+    // GLSL 真焦散光網動畫：與底砂使用同一套 56×36 細分與圓弧裁切，完全服貼起伏砂面絕不形成小水攤
     const causticsMat = createCausticsShaderMaterial();
-    causticsMat.uniforms.uIntensity.value = 0.14;
-    const causticsGeo =
-      tank.shape === 'curved'
-        ? createCurvedSurfaceGeometry(innerL - 0.04, innerW - 0.04, Math.max(0.02, glassCornerR - 0.045))
-        : new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04, 48, 30);
-
-    if (tank.shape === 'curved') {
-      const pos = causticsGeo.attributes.position;
-      const uvs = causticsGeo.attributes.uv;
-      for (let i = 0; i < pos.count; i++) {
-        uvs.setXY(
-          i,
-          (pos.getX(i) + (innerL - 0.04) / 2) / (innerL - 0.04),
-          (pos.getZ(i) + (innerW - 0.04) / 2) / (innerW - 0.04)
-        );
-      }
-      uvs.needsUpdate = true;
-    } else {
-      causticsGeo.rotateX(-Math.PI / 2);
-    }
-
-    // 將焦散網格頂點精準貼合底砂 3D 起伏表面上方 +0.008
+    causticsMat.uniforms.uIntensity.value = 0.12;
+    const causticsGeo = new THREE.PlaneGeometry(subL - 0.02, subW - 0.02, 56, 36);
+    causticsGeo.rotateX(-Math.PI / 2);
     {
       const cPos = causticsGeo.attributes.position;
+      const cUv = causticsGeo.attributes.uv;
       for (let i = 0; i < cPos.count; i++) {
-        const wx = cPos.getX(i);
-        const wz = cPos.getZ(i);
-        const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
-        const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
-        const cell = cellGrid[row * gridCols + col];
-        const baseY = cell
-          ? Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S)) + 0.012 + sampleSubstrateRipple(wx, wz, cell.type)
-          : maxSubH + 0.012;
-        cPos.setY(i, baseY + 0.008);
+        const clamped = clampToCurvedFront(
+          cPos.getX(i),
+          cPos.getZ(i),
+          (subL - 0.02) / 2,
+          (subW - 0.02) / 2,
+          Math.max(0.02, subR - 0.01)
+        );
+        cPos.setXYZ(i, clamped.x, getSurfaceYAt(clamped.x, clamped.z) + 0.006, clamped.z);
+        cUv.setXY(i, (clamped.x + subL / 2) / subL, (clamped.z + subW / 2) / subW);
       }
       cPos.needsUpdate = true;
-      causticsGeo.computeVertexNormals();
+      cUv.needsUpdate = true;
     }
-
     const causticsPlane = new THREE.Mesh(causticsGeo, causticsMat);
-    causticsPlane.position.set(0, 0, 0);
     mainRoot.add(causticsPlane);
 
-    // 藍綠透光水體與水面
+    // 藍綠透光水體與水面（水體底部延伸至缸底 y=0.005，完全包覆底砂、絕不在砂面上出現水平切面水攤）
     const marginUnits = (tank.waterMarginCm ?? 2) * S;
     const dropUnits = Math.max(0, previewWaterDropCm * S);
     const waterTopY = Math.max(maxSubH + 0.15, H - marginUnits - dropUnits);
     const waterHeight = Math.max(0.1, waterTopY - maxSubH);
+    const fullWaterSpanY = Math.max(0.15, waterTopY - 0.005);
 
     const waterBodyGeo =
       tank.shape === 'curved'
-        ? createCurvedTankGeometry(waterL, waterHeight, waterW, innerCornerR)
-        : new THREE.BoxGeometry(waterL, waterHeight, waterW);
+        ? createCurvedTankGeometry(waterL, fullWaterSpanY, waterW, innerCornerR)
+        : new THREE.BoxGeometry(waterL, fullWaterSpanY, waterW);
     const waterBody = new THREE.Mesh(
       waterBodyGeo,
       new THREE.MeshPhysicalMaterial({
         color: '#0d7a8a',
         transparent: true,
-        opacity: 0.08,
+        opacity: 0.06,
         roughness: 0.1,
         depthWrite: false,
       })
     );
-    waterBody.position.set(0, maxSubH + waterHeight / 2, 0);
+    waterBody.position.set(0, 0.005 + fullWaterSpanY / 2, 0);
     mainRoot.add(waterBody);
 
     const waterSurfaceGeo =
