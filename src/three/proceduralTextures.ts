@@ -250,52 +250,172 @@ export function createWalnutDeskTexture(): THREE.CanvasTexture {
 /**
  * 產生濕潤流木樹皮彩圖與凹凸貼圖
  */
-export function createDriftwoodTextures(): SubstrateTexturePair {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
+export interface DriftwoodTextureSet extends SubstrateTexturePair {
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
+
+export function createDriftwoodTextures(): DriftwoodTextureSet {
+  const size = 512;
+  const cCanvas = document.createElement('canvas');
+  cCanvas.width = size;
+  cCanvas.height = size;
+  const ctx = cCanvas.getContext('2d')!;
+
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = size;
+  rCanvas.height = size;
+  const rctx = rCanvas.getContext('2d')!;
 
   const bCanvas = document.createElement('canvas');
-  bCanvas.width = 256;
-  bCanvas.height = 256;
+  bCanvas.width = size;
+  bCanvas.height = size;
   const bctx = bCanvas.getContext('2d')!;
 
-  ctx.fillStyle = '#47301f';
-  ctx.fillRect(0, 0, 256, 256);
-  bctx.fillStyle = '#808080';
-  bctx.fillRect(0, 0, 256, 256);
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size;
+  nCanvas.height = size;
+  const nctx = nCanvas.getContext('2d')!;
 
-  for (let i = 0; i < 180; i++) {
-    const y = Math.random() * 256;
-    const dark = i % 2 === 0;
-    ctx.strokeStyle = dark ? '#2a1a10' : '#63452e';
-    ctx.lineWidth = 1 + Math.random() * 2.4;
-    bctx.strokeStyle = dark ? '#353535' : '#cccccc';
-    bctx.lineWidth = ctx.lineWidth;
+  // 確定性雜訊，讓縱向木紋、深裂縫與風化凹痕連貫無縫
+  const hash = (x: number, y: number) => {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return s - Math.floor(s);
+  };
+  const vNoise = (x: number, y: number) => {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy);
+    const b = hash(ix + 1, iy);
+    const c = hash(ix, iy + 1);
+    const d = hash(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  };
+  const fbm = (x: number, y: number) =>
+    vNoise(x, y) * 0.55 + vNoise(x * 2.1, y * 2.1) * 0.28 + vNoise(x * 4.3, y * 4.3) * 0.17;
 
-    const cp1y = y + (Math.random() - 0.5) * 16;
-    const cp2y = y + (Math.random() - 0.5) * 16;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.bezierCurveTo(85, cp1y, 170, cp2y, 256, y);
-    ctx.stroke();
+  const cImg = ctx.createImageData(size, size);
+  const bImg = bctx.createImageData(size, size);
+  const rImg = rctx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
 
-    bctx.beginPath();
-    bctx.moveTo(0, y);
-    bctx.bezierCurveTo(85, cp1y, 170, cp2y, 256, y);
-    bctx.stroke();
+  // U 軸沿木頭長度方向，V 軸繞截面一圈
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // 沿木頭方向的纖維扭曲
+      const warp = fbm(u * 4.0, v * 10.0) * 1.6;
+      const grain = fbm(u * 3.5, v * 36.0 + warp);
+      const fineFiber = vNoise(u * 12.0, v * 92.0 + warp * 2.2);
+
+      // 深淺不一的縱向裂縫（ridged crack）
+      const crackRaw = Math.abs(vNoise(u * 3.0, v * 22.0 + warp * 1.1) - 0.5) * 2.0;
+      const crack = Math.pow(Math.min(1, crackRaw * 2.8), 0.55); // 0 = 深裂縫，1 = 平木面
+
+      // 風化剝落凹痕
+      const peelRaw = fbm(u * 6.5 + 9.2, v * 14.0 + 3.7);
+      const peel = peelRaw < 0.34 ? (0.34 - peelRaw) * 1.65 : 0;
+
+      const h = Math.max(0, Math.min(1, (grain * 0.62 + fineFiber * 0.22 + 0.16) * crack - peel * 0.45));
+      heights[y * size + x] = h;
+
+      // 顏色：凹縫近黑、主體深咖啡、凸起稜脊偏淺灰褐
+      let r: number;
+      let g: number;
+      let b: number;
+      if (h < 0.28) {
+        // 深裂縫與凹處接近黑色
+        const k = h / 0.28;
+        r = 18 + k * 34;
+        g = 12 + k * 22;
+        b = 9 + k * 14;
+      } else if (h < 0.72) {
+        // 主體深咖啡沼澤木
+        const k = (h - 0.28) / 0.44;
+        r = 52 + k * 48;
+        g = 34 + k * 34;
+        b = 23 + k * 24;
+      } else {
+        // 凸起處偏淺灰褐色
+        const k = (h - 0.72) / 0.28;
+        r = 100 + k * 44;
+        g = 68 + k * 42;
+        b = 47 + k * 40;
+      }
+
+      const idx = (y * size + x) * 4;
+      cImg.data[idx] = Math.round(r);
+      cImg.data[idx + 1] = Math.round(g);
+      cImg.data[idx + 2] = Math.round(b);
+      cImg.data[idx + 3] = 255;
+
+      const bVal = Math.round(h * 255);
+      bImg.data[idx] = bVal;
+      bImg.data[idx + 1] = bVal;
+      bImg.data[idx + 2] = bVal;
+      bImg.data[idx + 3] = 255;
+
+      // roughness 落在 0.85–0.96（217–246），幾乎無高光
+      const roughVal = Math.round(218 + (1 - h) * 28);
+      rImg.data[idx] = roughVal;
+      rImg.data[idx + 1] = roughVal;
+      rImg.data[idx + 2] = roughVal;
+      rImg.data[idx + 3] = 255;
+    }
   }
 
-  const map = new THREE.CanvasTexture(canvas);
+  ctx.putImageData(cImg, 0, 0);
+  bctx.putImageData(bImg, 0, 0);
+  rctx.putImageData(rImg, 0, 0);
+
+  // 由高度圖生成切線空間 Normal Map（強化縱向木紋與裂縫立體感）
+  const nImg = nctx.createImageData(size, size);
+  const strength = 3.8;
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heights[y * size + xp] - heights[y * size + xm]) * strength;
+      const dy = (heights[yp * size + x] - heights[ym * size + x]) * strength;
+      const invLen = 1 / Math.hypot(-dx, -dy, 1);
+      const idx = (y * size + x) * 4;
+      nImg.data[idx] = Math.round((-dx * invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 1] = Math.round((-dy * invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 3] = 255;
+    }
+  }
+  nctx.putImageData(nImg, 0, 0);
+
+  const map = new THREE.CanvasTexture(cCanvas);
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(2.2, 1.4);
   map.colorSpace = THREE.SRGBColorSpace;
 
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.wrapS = THREE.RepeatWrapping;
   bumpMap.wrapT = THREE.RepeatWrapping;
-  return { map, bumpMap };
+  bumpMap.repeat.set(2.2, 1.4);
+
+  const normalMap = new THREE.CanvasTexture(nCanvas);
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.repeat.set(2.2, 1.4);
+
+  const roughnessMap = new THREE.CanvasTexture(rCanvas);
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.repeat.set(2.2, 1.4);
+
+  return { map, bumpMap, normalMap, roughnessMap };
 }
 
 /**

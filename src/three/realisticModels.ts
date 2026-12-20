@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 import type { EquipmentItem, LivestockItem, PlantItem } from '../types/aquarium';
-import { createFishSkinTexture, type SubstrateTexturePair } from './proceduralTextures';
+import { createFishSkinTexture, type DriftwoodTextureSet } from './proceduralTextures';
 
 export interface RealisticAssetContext {
-  woodTextures: SubstrateTexturePair;
+  woodTextures: DriftwoodTextureSet;
   rockTexture: THREE.CanvasTexture;
   snailTexture: THREE.CanvasTexture;
   registerTexture?: (tex: THREE.Texture) => void;
@@ -28,6 +28,269 @@ function createLanceLeafGeometry(length = 0.22, width = 0.07): THREE.BufferGeome
   shape.quadraticCurveTo(length * 0.35, -width, 0, 0);
   const geo = new THREE.ShapeGeometry(shape, 5);
   geo.rotateX(-Math.PI / 2);
+  return geo;
+}
+
+/**
+ * 有機水族沉木（杜鵑根／沼澤木）變徑扭轉枝幹幾何產生器：
+ * - 沿 3D 曲線逐圈掃掠，截面的半徑、扁平度與稜脊隨長度變化，並在中段加入螺旋扭轉
+ * - 透過頂點位移做出縱向木紋溝槽、深淺裂縫與風化剝落凹痕
+ * - 起／末端支援不規則參差斷口（非平切圓面）或自然收尖，接合處支援粗大平順喇叭口過渡
+ * - 逐頂點色彩整合：凸起淺灰褐、凹縫近黑、朝光上表面綠褐藻斑、貼砂變暗與交接處 AO
+ */
+interface OrganicBranchOptions {
+  curve: THREE.CatmullRomCurve3;
+  lengthSegs: number;
+  radialSegs: number;
+  startRadius: number;
+  endRadius: number;
+  flattenY?: number; // 截面略扁比例
+  twistRadians?: number; // 中段螺旋扭轉量
+  baseFlare?: number; // 分枝與主幹接合處平滑喇叭擴張倍率
+  jointAOStrength?: number; // 分枝接合基部 AO 強度
+  startCap?: 'jagged' | 'embedded';
+  endCap?: 'taper' | 'jagged';
+  seed?: number;
+}
+
+function createOrganicWoodBranchGeometry(opts: OrganicBranchOptions): THREE.BufferGeometry {
+  const {
+    curve,
+    lengthSegs,
+    radialSegs,
+    startRadius,
+    endRadius,
+    flattenY = 0.80,
+    twistRadians = 0.9,
+    baseFlare = 1.0,
+    jointAOStrength = 0.0,
+    startCap = 'embedded',
+    endCap = 'taper',
+    seed = 1.0,
+  } = opts;
+
+  const frames = curve.computeFrenetFrames(lengthSegs, false);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const colors: number[] = [];
+  const indices: number[] = [];
+
+  const ringCount = lengthSegs + 1;
+  const cols = radialSegs + 1; // 額外一欄閉合 UV 接縫
+  const pt = new THREE.Vector3();
+  const nVec = new THREE.Vector3();
+  const bVec = new THREE.Vector3();
+  const tVec = new THREE.Vector3();
+  const outDir = new THREE.Vector3();
+  const tmpColor = new THREE.Color();
+
+  for (let i = 0; i <= lengthSegs; i++) {
+    const t = i / lengthSegs;
+    curve.getPointAt(t, pt);
+    nVec.copy(frames.normals[i]);
+    bVec.copy(frames.binormals[i]);
+    tVec.copy(frames.tangents[i]);
+
+    // 半徑從粗到細收斂，加上自然節段起伏與分枝接合處平順喇叭口
+    const baseR = THREE.MathUtils.lerp(startRadius, endRadius, Math.pow(t, 0.85));
+    const flare = baseFlare > 1.0 ? 1.0 + (baseFlare - 1.0) * Math.pow(Math.max(0, 1.0 - t / 0.24), 2.1) : 1.0;
+    const organicSwell = 1.0 + 0.11 * Math.sin(t * 11.5 + seed * 2.3) + 0.06 * Math.cos(t * 23.0 - seed);
+    const ringRadius = baseR * flare * organicSwell;
+
+    // 中段集中扭轉（smoothstep 累積螺旋扭轉角）
+    const twistProg = THREE.MathUtils.smoothstep(t, 0.12, 0.88);
+    const twistAngle = twistProg * twistRadians;
+
+    // 末端收尖時在最後一小段略收細
+    const tipPinch = endCap === 'taper' && t > 0.88 ? THREE.MathUtils.lerp(1.0, 0.24, (t - 0.88) / 0.12) : 1.0;
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const v = j / radialSegs;
+      const theta = v * Math.PI * 2;
+      const twistedTheta = theta + twistAngle;
+
+      // 略扁不規則截面（2/3/5 階諧波）
+      const crossSec =
+        1.0 +
+        0.16 * Math.cos(2 * twistedTheta + seed * 1.7 + t * 2.5) +
+        0.12 * Math.sin(3 * twistedTheta - seed * 0.9 - t * 3.1) +
+        0.07 * Math.cos(5 * twistedTheta + t * 5.0);
+
+      // 縱向木紋溝槽與深裂縫位移（沿木頭方向延伸）
+      const groove =
+        0.10 * Math.sin(9 * twistedTheta + Math.sin(t * 7.0 + seed) * 1.2) +
+        0.07 * Math.cos(15 * twistedTheta - t * 3.0 + seed * 3.1);
+      // 銳利裂縫凹槽
+      const crackWave = Math.abs(Math.sin(4 * twistedTheta + 0.6 * Math.sin(t * 6.0 + seed)));
+      const crackDip = crackWave < 0.18 ? -(0.18 - crackWave) * 1.05 : 0;
+
+      // 局部風化剝落凹痕
+      const gougeMask = Math.sin(t * 14.0 + seed * 4.2) * Math.cos(3 * twistedTheta - seed * 2.1);
+      const gouge = gougeMask > 0.62 ? -(gougeMask - 0.62) * 0.42 : 0;
+
+      const dispFactor = Math.max(0.42, crossSec + groove + crackDip + gouge);
+      const localR = ringRadius * tipPinch * dispFactor;
+
+      const cosA = Math.cos(theta);
+      const sinA = Math.sin(theta);
+      // 略扁截面：沿 normal 稍寬、沿 binormal 稍扁
+      const rx = cosA * localR * 1.12;
+      const ry = sinA * localR * flattenY;
+
+      // 參差不齊的斷口沿切線微幅突出／凹陷
+      let axialJagged = 0;
+      if (startCap === 'jagged' && i === 0) {
+        axialJagged = -0.028 * (0.5 + 0.5 * Math.sin(3 * theta + seed) + 0.4 * Math.cos(7 * theta));
+      } else if (endCap === 'jagged' && i === lengthSegs) {
+        axialJagged = 0.032 * (0.35 + 0.65 * Math.sin(2 * theta + seed * 1.9) + 0.45 * Math.cos(5 * theta));
+      }
+
+      const vx = pt.x + nVec.x * rx + bVec.x * ry + tVec.x * axialJagged;
+      const vy = pt.y + nVec.y * rx + bVec.y * ry + tVec.y * axialJagged;
+      const vz = pt.z + nVec.z * rx + bVec.z * ry + tVec.z * axialJagged;
+      positions.push(vx, vy, vz);
+      uvs.push(t * 1.4, v);
+
+      // 估算外向法線 Y 分量（判斷是否朝上方受光）
+      outDir
+        .set(
+          nVec.x * cosA + bVec.x * sinA,
+          nVec.y * cosA + bVec.y * sinA,
+          nVec.z * cosA + bVec.z * sinA
+        )
+        .normalize();
+
+      // === 逐頂點色彩與 AO ===
+      // 1) 基礎凹凸明暗：凹縫接近黑色，凸起稜脊偏淺灰褐
+      const ridgeFactor = THREE.MathUtils.clamp((dispFactor - 0.72) / 0.55, 0, 1);
+      let cr = THREE.MathUtils.lerp(0.32, 1.18, ridgeFactor);
+      let cg = THREE.MathUtils.lerp(0.28, 1.12, ridgeFactor);
+      let cb = THREE.MathUtils.lerp(0.25, 1.06, ridgeFactor);
+
+      // 2) 斷口處（起／末參差斷口）呈現偏淺的灰褐色風化木質
+      const isBrokenEnd = (startCap === 'jagged' && t < 0.06) || (endCap === 'jagged' && t > 0.92);
+      if (isBrokenEnd) {
+        cr = THREE.MathUtils.lerp(cr, 1.24, 0.55);
+        cg = THREE.MathUtils.lerp(cg, 1.18, 0.55);
+        cb = THREE.MathUtils.lerp(cb, 1.10, 0.55);
+      }
+
+      // 3) 上表面朝光處帶一點綠褐色水草／藻類斑塊
+      const algaeNoise =
+        0.5 +
+        0.28 * Math.sin(vx * 8.5 + vz * 6.2 + seed) +
+        0.22 * Math.cos(vx * 15.0 - vz * 11.0 + vy * 9.0);
+      if (outDir.y > 0.28 && vy > 0.04 && algaeNoise > 0.56) {
+        const algaeStrength =
+          THREE.MathUtils.clamp((outDir.y - 0.28) / 0.65, 0, 1) *
+          THREE.MathUtils.clamp((algaeNoise - 0.56) / 0.38, 0, 1) *
+          0.52;
+        tmpColor.setRGB(cr, cg, cb).lerp(new THREE.Color('#5a6d38'), algaeStrength);
+        cr = tmpColor.r;
+        cg = tmpColor.g;
+        cb = tmpColor.b;
+      }
+
+      // 4) 貼近底砂的部分顏色較深＋貼地 AO
+      const groundAO = THREE.MathUtils.lerp(0.38, 1.0, THREE.MathUtils.smoothstep(vy, -0.02, 0.14));
+      // 5) 分枝交接處 AO 變暗
+      const jointAO =
+        jointAOStrength > 0
+          ? THREE.MathUtils.lerp(1.0 - jointAOStrength, 1.0, THREE.MathUtils.smoothstep(t, 0.0, 0.24))
+          : 1.0;
+
+      const totalAO = groundAO * jointAO;
+      colors.push(
+        THREE.MathUtils.clamp(cr * totalAO, 0.08, 1.35),
+        THREE.MathUtils.clamp(cg * totalAO, 0.07, 1.3),
+        THREE.MathUtils.clamp(cb * totalAO, 0.06, 1.25)
+      );
+    }
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * cols + j;
+      const b = i * cols + (j + 1);
+      const c = (i + 1) * cols + j;
+      const d = (i + 1) * cols + (j + 1);
+      // 朝外法線繞序
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+
+  // 不規則參差斷口封口（絕非平切圓面）
+  const addIrregularCap = (ringIdx: number, isStart: boolean, lighterWood: boolean) => {
+    const t = isStart ? 0 : 1;
+    curve.getPointAt(t, pt);
+    tVec.copy(frames.tangents[ringIdx]);
+    const centerShift = isStart ? -0.014 : 0.018;
+    const centerIndex = positions.length / 3;
+    positions.push(
+      pt.x + tVec.x * centerShift,
+      pt.y + tVec.y * centerShift,
+      pt.z + tVec.z * centerShift
+    );
+    uvs.push(t, 0.5);
+    const capCol = lighterWood ? [1.22, 1.14, 1.02] : [0.42, 0.36, 0.30];
+    colors.push(capCol[0], capCol[1], capCol[2]);
+
+    for (let j = 0; j < radialSegs; j++) {
+      const v0 = ringIdx * cols + j;
+      const v1 = ringIdx * cols + (j + 1);
+      if (isStart) {
+        indices.push(centerIndex, v1, v0);
+      } else {
+        indices.push(centerIndex, v0, v1);
+      }
+    }
+  };
+
+  addIrregularCap(0, true, startCap === 'jagged');
+  addIrregularCap(lengthSegs, false, endCap === 'jagged');
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * 沉木樹瘤／節疤幾何（不規則隆起＋周邊深裂 AO＋頂端灰褐磨耗）
+ */
+function createWoodBurlGeometry(radius: number, seed: number): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(radius, 2);
+  const pos = geo.attributes.position;
+  const colArr = new Float32Array(pos.count * 3);
+
+  for (let i = 0; i < pos.count; i++) {
+    const vx = pos.getX(i);
+    const vy = pos.getY(i);
+    const vz = pos.getZ(i);
+    const ang = Math.atan2(vz, vx);
+    const n =
+      1.0 +
+      0.22 * Math.sin(vx * 22 + seed * 3.1) * Math.cos(vy * 19 - seed) +
+      0.14 * Math.sin(5 * ang + vz * 18);
+    // 略扁不規則瘤狀
+    const nx = vx * n * 1.24;
+    const ny = vy * n * 0.78;
+    const nz = vz * n * 1.08;
+    pos.setXYZ(i, nx, ny, nz);
+
+    // 樹瘤底部接合處較暗（AO），頂部磨耗偏淺灰褐
+    const ridge = THREE.MathUtils.clamp((n - 0.75) / 0.55, 0, 1);
+    const rimAO = THREE.MathUtils.lerp(0.45, 1.0, THREE.MathUtils.smoothstep(ny / radius, -0.7, 0.5));
+    colArr[i * 3] = THREE.MathUtils.lerp(0.42, 1.15, ridge) * rimAO;
+    colArr[i * 3 + 1] = THREE.MathUtils.lerp(0.36, 1.08, ridge) * rimAO;
+    colArr[i * 3 + 2] = THREE.MathUtils.lerp(0.30, 0.98, ridge) * rimAO;
+  }
+
+  geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+  geo.computeVertexNormals();
   return geo;
 }
 
@@ -206,43 +469,155 @@ export function buildRealisticPlantMesh(
   }
 
   if (plant.style === 'driftwood') {
-    // 濕潤自然流木（樹皮貼圖＋凹凸貼圖＋微濕光澤＋有機多層分枝）
+    // 照片級水族沉木（杜鵑根／沼澤木風格）：霧面高粗糙度、縱向裂縫法線、逐頂點凹凸灰褐／綠褐藻斑／AO
     const woodMat = new THREE.MeshStandardMaterial({
       map: assets.woodTextures.map,
-      bumpMap: assets.woodTextures.bumpMap,
-      bumpScale: 0.03,
-      color: '#6b4c35',
-      roughness: 0.62,
-      metalness: 0.04,
+      normalMap: assets.woodTextures.normalMap,
+      normalScale: new THREE.Vector2(1.35, 1.35),
+      roughnessMap: assets.woodTextures.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.0,
+      envMapIntensity: 0.22,
+      vertexColors: true,
     });
 
+    // 1. 主幹（長約 20 cm = 2.0 units）：斜躺底砂，粗端與中下段微埋入底砂，細端略微翹起，中段帶螺旋扭轉
     const mainCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.66, 0.09, 0.08),
-      new THREE.Vector3(-0.24, 0.15, -0.05),
-      new THREE.Vector3(0.24, 0.22, 0.06),
-      new THREE.Vector3(0.66, 0.12, -0.06),
+      new THREE.Vector3(0.92, -0.025, -0.08), // 粗根端稍微埋進底砂 (1.55 cm 半徑)
+      new THREE.Vector3(0.42, 0.045, 0.04),
+      new THREE.Vector3(-0.08, 0.115, -0.05),
+      new THREE.Vector3(-0.56, 0.195, 0.06),
+      new THREE.Vector3(-0.98, 0.335, -0.02), // 細梢端略微翹起 (0.52 cm 半徑)
     ]);
-    g.add(new THREE.Mesh(new THREE.TubeGeometry(mainCurve, 24, 0.115, 10, false), woodMat));
+    const mainTrunk = new THREE.Mesh(
+      createOrganicWoodBranchGeometry({
+        curve: mainCurve,
+        lengthSegs: 28,
+        radialSegs: 16,
+        startRadius: 0.155,
+        endRadius: 0.052,
+        flattenY: 0.78,
+        twistRadians: 1.48, // 中段約 85° 自然扭轉
+        startCap: 'jagged',
+        endCap: 'jagged',
+        seed: 1.7,
+      }),
+      woodMat
+    );
+    g.add(mainTrunk);
 
-    const branch1 = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.1, 0.17, -0.03),
-      new THREE.Vector3(0.14, 0.37, -0.09),
-      new THREE.Vector3(0.36, 0.56, -0.13),
+    // 2. 分枝 1（主上分枝，長 ~11.5 cm）：從主幹中右接合處粗大平順長出，向右上優雅彎曲收尖
+    const branch1Curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.24, 0.065, 0.02),
+      new THREE.Vector3(0.38, 0.24, -0.04),
+      new THREE.Vector3(0.58, 0.44, -0.11),
+      new THREE.Vector3(0.76, 0.62, -0.15),
     ]);
-    g.add(new THREE.Mesh(new THREE.TubeGeometry(branch1, 14, 0.052, 8, false), woodMat));
+    const branch1 = new THREE.Mesh(
+      createOrganicWoodBranchGeometry({
+        curve: branch1Curve,
+        lengthSegs: 16,
+        radialSegs: 12,
+        startRadius: 0.078,
+        endRadius: 0.024,
+        flattenY: 0.84,
+        twistRadians: 0.85,
+        baseFlare: 1.55,
+        jointAOStrength: 0.44,
+        startCap: 'embedded',
+        endCap: 'taper',
+        seed: 3.2,
+      }),
+      woodMat
+    );
+    g.add(branch1);
 
-    const branch2 = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0.18, 0.21, 0.05),
-      new THREE.Vector3(0.38, 0.35, 0.18),
-      new THREE.Vector3(0.54, 0.44, 0.22),
+    // 3. 分枝 2（後上分枝，長 ~9.5 cm）：從主幹中左長出，往左後方伸展，末端為不規則斜斷口
+    const branch2Curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.22, 0.135, -0.03),
+      new THREE.Vector3(-0.36, 0.28, -0.14),
+      new THREE.Vector3(-0.56, 0.42, -0.24),
+      new THREE.Vector3(-0.74, 0.49, -0.29),
     ]);
-    g.add(new THREE.Mesh(new THREE.TubeGeometry(branch2, 12, 0.04, 8, false), woodMat));
+    const branch2 = new THREE.Mesh(
+      createOrganicWoodBranchGeometry({
+        curve: branch2Curve,
+        lengthSegs: 14,
+        radialSegs: 11,
+        startRadius: 0.064,
+        endRadius: 0.026,
+        flattenY: 0.86,
+        twistRadians: -0.7,
+        baseFlare: 1.5,
+        jointAOStrength: 0.42,
+        startCap: 'embedded',
+        endCap: 'jagged',
+        seed: 5.4,
+      }),
+      woodMat
+    );
+    g.add(branch2);
 
-    const rootTwig = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.34, 0.13, -0.02),
-      new THREE.Vector3(-0.52, 0.24, -0.15),
+    // 4. 分枝 3（前下根支，長 ~7.5 cm）：從粗端偏前斜向下插入底砂，強化紮根埋砂穩固感
+    const rootLegCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.54, 0.055, 0.02),
+      new THREE.Vector3(0.46, 0.04, 0.19),
+      new THREE.Vector3(0.32, -0.035, 0.34), // 末端埋入底砂
     ]);
-    g.add(new THREE.Mesh(new THREE.TubeGeometry(rootTwig, 8, 0.032, 7, false), woodMat));
+    const rootLeg = new THREE.Mesh(
+      createOrganicWoodBranchGeometry({
+        curve: rootLegCurve,
+        lengthSegs: 11,
+        radialSegs: 10,
+        startRadius: 0.072,
+        endRadius: 0.032,
+        flattenY: 0.80,
+        twistRadians: 0.4,
+        baseFlare: 1.48,
+        jointAOStrength: 0.46,
+        startCap: 'embedded',
+        endCap: 'taper',
+        seed: 7.1,
+      }),
+      woodMat
+    );
+    g.add(rootLeg);
+
+    // 5. 斷掉的短殘枝（長 ~3.4 cm）：末端為參差劈裂斜斷口（偏淺灰褐）
+    const brokenStubCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.04, 0.11, -0.02),
+      new THREE.Vector3(0.04, 0.21, 0.10),
+      new THREE.Vector3(0.09, 0.29, 0.18),
+    ]);
+    const brokenStub = new THREE.Mesh(
+      createOrganicWoodBranchGeometry({
+        curve: brokenStubCurve,
+        lengthSegs: 8,
+        radialSegs: 10,
+        startRadius: 0.052,
+        endRadius: 0.038,
+        flattenY: 0.88,
+        twistRadians: 0.25,
+        baseFlare: 1.42,
+        jointAOStrength: 0.45,
+        startCap: 'embedded',
+        endCap: 'jagged',
+        seed: 9.6,
+      }),
+      woodMat
+    );
+    g.add(brokenStub);
+
+    // 6. 兩個樹瘤／節疤（Burl / Knot）
+    const burl1 = new THREE.Mesh(createWoodBurlGeometry(0.076, 2.3), woodMat);
+    burl1.position.set(0.14, 0.155, -0.06);
+    burl1.rotation.set(0.25, 0.4, -0.2);
+    g.add(burl1);
+
+    const burl2 = new THREE.Mesh(createWoodBurlGeometry(0.062, 6.8), woodMat);
+    burl2.position.set(-0.46, 0.17, 0.085);
+    burl2.rotation.set(-0.3, -0.5, 0.35);
+    g.add(burl2);
 
     enableShadows(g, true, true);
     return { group: g, swayable: false };
