@@ -186,6 +186,7 @@ function upgradeMeshToPhysicalMaterial(
     isCory?: boolean;
     isFish?: boolean;
     hasSkeletalAnim?: boolean;
+    flipHeadTail?: boolean;
     swimUniforms?: SwimShaderUniforms;
     plantUniforms?: PlantSwayUniforms;
     isHangingPlant?: boolean;
@@ -248,14 +249,22 @@ function upgradeMeshToPhysicalMaterial(
         gBox.getSize(gSize);
         const alongZ = gSize.z > gSize.x * 1.15;
         const bodyLen = alongZ ? gSize.z : gSize.x;
-        const headCoord = alongZ ? gBox.max.z : gBox.max.x;
+        // 若該模型套用了 180° rotationYOffset，代表其局部座標的頭在 min 端、尾在 max 端
+        const flipped = Boolean(options.flipHeadTail);
+        const headCoord = alongZ
+          ? flipped
+            ? gBox.min.z
+            : gBox.max.z
+          : flipped
+            ? gBox.min.x
+            : gBox.max.x;
         const meshSwimUniforms: SwimShaderUniforms = {
           ...options.swimUniforms,
           uBodyLength: { value: Math.max(0.0001, bodyLen) },
           uHeadCoord: { value: headCoord },
-          uSwimAmp: { value: bodyLen * 0.09 },
+          uSwimAmp: { value: bodyLen * 0.085 },
           uAxisMode: { value: alongZ ? 1 : 0 },
-          uHeadDir: { value: 1 },
+          uHeadDir: { value: flipped ? -1 : 1 },
         };
         applyFishSwimShader(phys, meshSwimUniforms);
       } else {
@@ -451,6 +460,7 @@ export async function instantiateLivestockAsset(
           isCory: item.category === 'cory',
           isFish,
           hasSkeletalAnim,
+          flipHeadTail: Math.abs(Math.sin((manifest.rotationYOffset ?? 0) / 2)) > 0.5,
           swimUniforms,
         });
       }
