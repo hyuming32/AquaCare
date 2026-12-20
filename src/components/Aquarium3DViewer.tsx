@@ -15,6 +15,7 @@ import {
   Plus,
   RotateCcw,
   RotateCw,
+  Sparkles,
   Trash2,
   X,
   ZoomIn,
@@ -42,6 +43,7 @@ import {
 } from '../three/proceduralTextures';
 import {
   buildRealisticEquipmentMesh,
+  buildRealisticLivestockMesh,
   buildRealisticPlantMesh,
   type RealisticAssetContext,
 } from '../three/realisticModels';
@@ -144,13 +146,15 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
 
-  const [sculptMode, setSculptMode] = useState(false);
+  const [viewerMode, setViewerMode] = useState<'view' | 'realistic' | 'edit'>('view');
   const [showManifest, setShowManifest] = useState(false);
   const [assetStatuses, setAssetStatuses] = useState<Record<string, AssetLoadStatus>>({});
   const [selectedRef, setSelectedRef] = useState<{ kind: 'plant' | 'equipment'; id: string } | null>(
     null
   );
 
+  const isRealisticMode = viewerMode === 'realistic';
+  const sculptMode = viewerMode === 'edit';
   const sculptModeRef = useRef(sculptMode);
   sculptModeRef.current = sculptMode;
   const selectedIdRef = useRef<string | null>(null);
@@ -210,58 +214,63 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       alpha: false,
       powerPreference: 'high-performance',
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, isRealisticMode ? 2 : 1.5));
     renderer.setSize(width, height);
-    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.enabled = isRealisticMode;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    renderer.toneMappingExposure = isRealisticMode ? 1.08 : 1.12;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
-    // 後製管線：RenderPass + UnrealBloomPass + OutputPass（ACESFilmic）
-    const composer = new EffectComposer(renderer);
-    composer.addPass(new RenderPass(scene, camera));
-    const bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
-      0.26, // 柔和微光強度
-      0.42, // 光暈半徑
-      0.86 // 僅高光 LED、燈魚藍線與焦散亮處發光
-    );
-    composer.addPass(bloomPass);
-    composer.addPass(new OutputPass());
+    // 後製管線：僅「擬真觀賞」啟用 EffectComposer + UnrealBloomPass；純觀賞與自由造景直接渲染加速
+    let composer: EffectComposer | null = null;
+    if (isRealisticMode) {
+      composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(scene, camera));
+      const bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(width, height),
+        0.26, // 柔和微光強度
+        0.42, // 光暈半徑
+        0.86 // 僅高光 LED、燈魚藍線與焦散亮處發光
+      );
+      composer.addPass(bloomPass);
+      composer.addPass(new OutputPass());
+    }
 
-    // HDRI 環境光（優先載入 public/env/aquarium_studio.hdr，找不到時使用 PMREM RoomEnvironment）
+    // HDRI 環境光：純觀賞／自由造景使用極輕量 RoomEnvironment；擬真觀賞才載入 aquarium_studio.hdr
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
     let currentEnvRT: THREE.WebGLRenderTarget | null = pmremGenerator.fromScene(roomEnv, 0.04);
     scene.environment = currentEnvRT.texture;
-    scene.environmentIntensity = 0.55;
+    scene.environmentIntensity = isRealisticMode ? 0.55 : 0.65;
     roomEnv.dispose();
 
-    const rgbeLoader = new RGBELoader();
-    rgbeLoader.load(
-      `${import.meta.env.BASE_URL}env/aquarium_studio.hdr`,
-      (hdrTex) => {
-        if (disposed) {
+    if (isRealisticMode) {
+      const rgbeLoader = new RGBELoader();
+      rgbeLoader.load(
+        `${import.meta.env.BASE_URL}env/aquarium_studio.hdr`,
+        (hdrTex) => {
+          if (disposed) {
+            hdrTex.dispose();
+            return;
+          }
+          const envRT = pmremGenerator.fromEquirectangular(hdrTex);
           hdrTex.dispose();
-          return;
+          currentEnvRT?.dispose();
+          currentEnvRT = envRT;
+          scene.environment = envRT.texture;
+          scene.environmentIntensity = 0.72;
+          setAssetStatuses((prev) => ({ ...prev, 'aquarium_studio.hdr': 'loaded' }));
+        },
+        undefined,
+        () => {
+          if (!disposed) {
+            setAssetStatuses((prev) => ({ ...prev, 'aquarium_studio.hdr': 'placeholder' }));
+          }
         }
-        const envRT = pmremGenerator.fromEquirectangular(hdrTex);
-        hdrTex.dispose();
-        currentEnvRT?.dispose();
-        currentEnvRT = envRT;
-        scene.environment = envRT.texture;
-        scene.environmentIntensity = 0.72;
-        setAssetStatuses((prev) => ({ ...prev, 'aquarium_studio.hdr': 'loaded' }));
-      },
-      undefined,
-      () => {
-        if (!disposed) {
-          setAssetStatuses((prev) => ({ ...prev, 'aquarium_studio.hdr': 'placeholder' }));
-        }
-      }
-    );
+      );
+    }
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -935,7 +944,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const pz = -innerW / 2 + 0.18 + zNorm * (innerW - 0.36);
       const py = plant.zone === 'floating' ? waterTopY - 0.06 : maxSubH;
 
-      if (SOLID_DECOR_STYLES.includes(plant.style)) {
+      if (SOLID_DECOR_STYLES.includes(plant.style) || !isRealisticMode) {
         const { group: mesh } = buildRealisticPlantMesh(plant, H, assetCtx);
         mesh.scale.setScalar(plant.scale ?? 1.0);
         mesh.rotation.y = ((plant.rotationDeg ?? 0) * Math.PI) / 180;
@@ -943,7 +952,9 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         mesh.userData.interactiveId = plant.id;
         mesh.userData.interactiveKind = 'plant';
         mainRoot.add(mesh);
-        registerObstacleFromObject(mesh);
+        if (SOLID_DECOR_STYLES.includes(plant.style)) {
+          registerObstacleFromObject(mesh);
+        }
         interactiveHandles.push({
           kind: 'plant',
           id: plant.id,
@@ -953,7 +964,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           baseY: py,
         });
       } else {
-        // 水草（金魚藻、莫絲球、羽毛草）：透過 GLTFLoader 載入，缺檔時使用 InstancedMesh 葉片＋水流 Shader
+        // 擬真觀賞模式：水草使用高擬真 PBR + InstancedMesh + 水流 Shader（支援 GLB）
         const holder = new THREE.Group();
         holder.position.set(px, py, pz);
         holder.scale.setScalar(plant.scale ?? 1.0);
@@ -1124,17 +1135,24 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
 
         const swimmerRef = swimmers[swimmers.length - 1];
-        instantiateLivestockAsset(item, sharedTimeUniform, phase, assetCtx).then(
-          ({ group, status, filename, mixer, tail }) => {
-            if (disposed) return;
-            holder.add(group);
-            if (mixer) mixers.push(mixer);
-            if (tail && swimmerRef) swimmerRef.tail = tail;
-            setAssetStatuses((prev) =>
-              prev[filename] === status ? prev : { ...prev, [filename]: status }
-            );
-          }
-        );
+        if (isRealisticMode) {
+          instantiateLivestockAsset(item, sharedTimeUniform, phase, assetCtx).then(
+            ({ group, status, filename, mixer, tail }) => {
+              if (disposed) return;
+              holder.add(group);
+              if (mixer) mixers.push(mixer);
+              if (tail && swimmerRef) swimmerRef.tail = tail;
+              setAssetStatuses((prev) =>
+                prev[filename] === status ? prev : { ...prev, [filename]: status }
+              );
+            }
+          );
+        } else {
+          // 純觀賞／自由造景預設不載入 GLB，改用極輕量程序化生物加速渲染與拖曳
+          const { group: liteGroup, tail } = buildRealisticLivestockMesh(item, assetCtx);
+          holder.add(liteGroup);
+          if (tail && swimmerRef) swimmerRef.tail = tail;
+        }
       }
     }
 
@@ -1302,14 +1320,46 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       return null;
     };
 
+    // 為每個可拖曳物件建立極輕量 12 三角形透明碰撞盒（Hitbox），避免滑鼠移動時遞迴掃描水草葉片造成延遲
+    const hitProxyMat = new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      colorWrite: false,
+    });
+    const hitProxyMeshes: THREE.Mesh[] = [];
+    const tmpBox = new THREE.Box3();
+    const tmpSize = new THREE.Vector3();
+    const tmpCenter = new THREE.Vector3();
+
+    for (const handle of interactiveHandles) {
+      handle.group.updateMatrixWorld(true);
+      tmpBox.setFromObject(handle.group);
+      if (tmpBox.isEmpty()) {
+        tmpSize.set(0.45, 0.55, 0.45);
+        tmpCenter.set(0, 0.28, 0);
+      } else {
+        tmpBox.getSize(tmpSize);
+        tmpBox.getCenter(tmpCenter);
+        handle.group.worldToLocal(tmpCenter);
+        tmpSize.set(
+          Math.max(0.28, tmpSize.x / Math.max(0.2, handle.group.scale.x)),
+          Math.max(0.28, tmpSize.y / Math.max(0.2, handle.group.scale.y)),
+          Math.max(0.28, tmpSize.z / Math.max(0.2, handle.group.scale.z))
+        );
+      }
+      const proxy = new THREE.Mesh(new THREE.BoxGeometry(tmpSize.x, tmpSize.y, tmpSize.z), hitProxyMat);
+      proxy.position.copy(tmpCenter);
+      proxy.userData.interactiveId = handle.id;
+      handle.group.add(proxy);
+      hitProxyMeshes.push(proxy);
+    }
+
     const onPointerDown = (e: PointerEvent) => {
       if (!sculptModeRef.current || e.button !== 0) return;
       getNdc(e);
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObjects(
-        interactiveHandles.map((h) => h.group),
-        true
-      );
+      const hits = raycaster.intersectObjects(hitProxyMeshes, false);
       if (hits.length === 0) {
         setSelectedRef(null);
         return;
@@ -1348,10 +1398,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
         return;
       }
-      const hits = raycaster.intersectObjects(
-        interactiveHandles.map((h) => h.group),
-        true
-      );
+      const hits = raycaster.intersectObjects(hitProxyMeshes, false);
       renderer.domElement.style.cursor = hits.length > 0 ? 'grab' : 'default';
     };
 
@@ -1718,7 +1765,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
 
       controls.update();
-      composer.render();
+      if (composer) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
     };
     animate();
 
@@ -1729,7 +1780,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
-      composer.setSize(w, h);
+      composer?.setSize(w, h);
     };
     window.addEventListener('resize', handleResize);
 
@@ -1745,11 +1796,12 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       currentEnvRT?.dispose();
       pmremGenerator.dispose();
       godRayMat.dispose();
+      hitProxyMat.dispose();
       texturesToDispose.forEach((t) => t.dispose());
-      composer.dispose();
+      composer?.dispose();
       renderer.dispose();
     };
-  }, [tank, equipment, plants, livestock, companion, previewWaterDropCm]);
+  }, [tank, equipment, plants, livestock, companion, previewWaterDropCm, isRealisticMode]);
 
   const setPresetView = (mode: 'front' | 'angle' | 'top') => {
     const cam = cameraRef.current;
@@ -1807,10 +1859,16 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           <button
             type="button"
             onClick={() => setShowManifest((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-semibold text-amber-200 border border-amber-400/35 hover:bg-amber-500/30 backdrop-blur transition"
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold border backdrop-blur transition ${
+              isRealisticMode
+                ? 'bg-amber-500/20 text-amber-200 border-amber-400/35 hover:bg-amber-500/30'
+                : 'bg-slate-900/80 text-slate-300 border-slate-700/80 hover:text-white'
+            }`}
           >
             <FileBox className="h-3.5 w-3.5" />
-            GLB 模型 ({loadedGlbCount}/{REQUIRED_MODEL_MANIFEST.length})
+            {isRealisticMode
+              ? `GLB 模型 (${loadedGlbCount}/${REQUIRED_MODEL_MANIFEST.length})`
+              : '輕量高速（未開 GLB）'}
           </button>
         </div>
 
@@ -1860,16 +1918,16 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           </div>
         )}
 
-        {/* 右上角：純觀賞 vs 自由造景 */}
+        {/* 右上角：純觀賞 / 擬真觀賞 / 自由造景 */}
         <div className="absolute top-3 right-3 flex items-center gap-1 rounded-xl border border-slate-700/80 bg-slate-900/85 p-1 text-xs backdrop-blur">
           <button
             type="button"
             onClick={() => {
-              setSculptMode(false);
+              setViewerMode('view');
               setSelectedRef(null);
             }}
             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
-              !sculptMode ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
+              viewerMode === 'view' ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
             }`}
           >
             <Eye className="h-3.5 w-3.5" />
@@ -1877,9 +1935,24 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setSculptMode(true)}
+            onClick={() => {
+              setViewerMode('realistic');
+              setSelectedRef(null);
+            }}
             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
-              sculptMode ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
+              viewerMode === 'realistic'
+                ? 'bg-emerald-400 text-slate-950'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            擬真觀賞
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewerMode('edit')}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-semibold transition ${
+              viewerMode === 'edit' ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:text-white'
             }`}
           >
             <Move className="h-3.5 w-3.5" />
@@ -2058,9 +2131,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
         {/* 左下角提示 */}
         <div className="pointer-events-none absolute bottom-3 left-3 hidden sm:block rounded-lg bg-slate-900/70 px-2.5 py-1 text-[11px] text-cyan-200/90 backdrop-blur">
-          {sculptMode
-            ? '自由造景：點選並拖曳流木／石頭／蝦屋／水草／設備・拖曳空白處旋轉視角'
-            : '純觀賞模式：GLTFLoader + PBR + Shader + Bloom（拖曳旋轉・滾輪縮放）'}
+          {viewerMode === 'edit'
+            ? '自由造景（輕量高速）：點選並拖曳流木／石頭／蝦屋／水草／設備・拖曳空白處旋轉視角'
+            : viewerMode === 'realistic'
+              ? '擬真觀賞：GLTFLoader + PBR 照片級水草 + HDRI + Bloom（拖曳旋轉・滾輪縮放）'
+              : '純觀賞（輕量高速）：不載入 GLB 模型，高幀率流暢預覽（切至「擬真觀賞」看完整照片級模型）'}
         </div>
       </div>
 
