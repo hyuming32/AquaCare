@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { LivestockItem, PlantItem } from '../types/aquarium';
 import {
   applyFishSwimShader,
@@ -7,6 +8,10 @@ import {
   type PlantSwayUniforms,
   type SwimShaderUniforms,
 } from './aquaticShaders';
+import {
+  buildRealisticLivestockMesh,
+  type RealisticAssetContext,
+} from './realisticModels';
 
 export interface RequiredModelEntry {
   key: string;
@@ -15,6 +20,7 @@ export interface RequiredModelEntry {
   label: string;
   kind: 'livestock' | 'plant' | 'hdri';
   targetSizeUnits: number; // 1 unit = 10 cm
+  rotationYOffset?: number; // 個別模型水平旋轉校正（弧度），修正朝向相反
 }
 
 export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
@@ -31,9 +37,19 @@ export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
     key: 'sunkist_shrimp',
     filename: 'sunkist_shrimp.glb',
     path: 'public/models/sunkist_shrimp.glb',
-    label: '香吉士蝦（兼作極火蝦預設）',
+    label: '香吉士蝦',
     kind: 'livestock',
     targetSizeUnits: 0.22,
+    rotationYOffset: Math.PI,
+  },
+  {
+    key: 'red_cherry_shrimp',
+    filename: 'red_cherry_shrimp.glb',
+    path: 'public/models/red_cherry_shrimp.glb',
+    label: '極火蝦',
+    kind: 'livestock',
+    targetSizeUnits: 0.22,
+    rotationYOffset: Math.PI,
   },
   {
     key: 'neon_tetra',
@@ -45,11 +61,12 @@ export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
   },
   {
     key: 'lampeye_killifish',
-    filename: 'lampeye_killifish.glb',
-    path: 'public/models/lampeye_killifish.glb',
+    filename: 'Oryzias_javanicus.glb',
+    path: 'public/models/Oryzias_javanicus.glb',
     label: '女王燈魚',
     kind: 'livestock',
     targetSizeUnits: 0.3,
+    rotationYOffset: Math.PI,
   },
   {
     key: 'white_cloud_minnow',
@@ -58,6 +75,7 @@ export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
     label: '金白雲山',
     kind: 'livestock',
     targetSizeUnits: 0.32,
+    rotationYOffset: Math.PI,
   },
   {
     key: 'horned_nerite_snail',
@@ -105,12 +123,23 @@ export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
 
 export type AssetLoadStatus = 'loaded' | 'placeholder';
 
+export interface LoadedGLBAsset {
+  scene: THREE.Group;
+  animations: THREE.AnimationClip[];
+}
+
 const gltfLoader = new GLTFLoader();
-const glbCache = new Map<string, Promise<THREE.Group | null>>();
+const glbCache = new Map<string, Promise<LoadedGLBAsset | null>>();
 
 export function getLivestockModelKey(item: LivestockItem): string {
   if (item.category === 'cory') return 'corydoras_panda';
-  if (item.category === 'shrimp') return 'sunkist_shrimp';
+  if (item.category === 'shrimp') {
+    const name = item.species || '';
+    if (name.includes('極火') || name.toLowerCase().includes('cherry') || name.toLowerCase().includes('red')) {
+      return 'red_cherry_shrimp';
+    }
+    return 'sunkist_shrimp';
+  }
   if (item.category === 'tetra') return 'neon_tetra';
   if (item.category === 'top_fish') return 'lampeye_killifish';
   if (item.category === 'rasbora') return 'white_cloud_minnow';
@@ -126,15 +155,17 @@ export function getPlantModelKey(plant: PlantItem): string | null {
 }
 
 /**
- * 透過 GLTFLoader 非同步載入指定 GLB 模型（內建快取，找不到檔案時回傳 null 以便切換佔位模型）
+ * 透過 GLTFLoader 非同步載入指定 GLB 模型（內建快取，保留動畫，找不到檔案時回傳 null 以便切換佔位模型）
  */
-export function loadGLBTemplate(filename: string): Promise<THREE.Group | null> {
+export function loadGLBTemplate(filename: string): Promise<LoadedGLBAsset | null> {
   if (!glbCache.has(filename)) {
-    const url = `${import.meta.env.BASE_URL}models/${filename}`;
-    const p = new Promise<THREE.Group | null>((resolve) => {
+    const url = `${import.meta.env.BASE_URL}models/${encodeURIComponent(filename)}`;
+    const p = new Promise<LoadedGLBAsset | null>((resolve) => {
       gltfLoader.load(
         url,
-        (gltf) => resolve(gltf.scene),
+        (gltf) => {
+          resolve({ scene: gltf.scene, animations: gltf.animations || [] });
+        },
         undefined,
         () => resolve(null)
       );
@@ -145,14 +176,16 @@ export function loadGLBTemplate(filename: string): Promise<THREE.Group | null> {
 }
 
 /**
- * 將載入的 GLB 材質升級為 MeshPhysicalMaterial（保留 PBR 貼圖，魚鰭半透明，燈魚藍線加 iridescence）
+ * 將載入的 GLB 材質升級為 MeshPhysicalMaterial（保留 PBR 貼圖與透明魚鰭，燈魚藍線加 iridescence）
  */
 function upgradeMeshToPhysicalMaterial(
   mesh: THREE.Mesh,
   options: {
     tintColor?: string;
     isNeonTetra?: boolean;
+    isCory?: boolean;
     isFish?: boolean;
+    hasSkeletalAnim?: boolean;
     swimUniforms?: SwimShaderUniforms;
     plantUniforms?: PlantSwayUniforms;
     isHangingPlant?: boolean;
@@ -161,10 +194,20 @@ function upgradeMeshToPhysicalMaterial(
   const convertOne = (src: THREE.Material): THREE.MeshPhysicalMaterial => {
     const std = src as THREE.MeshStandardMaterial;
     const matName = (src.name || mesh.name || '').toLowerCase();
-    const isFin = matName.includes('fin') || matName.includes('tail') || std.transparent;
+    // 只有材質/網格名稱明確標示為魚鰭才強制半透明；若只是 glTF alphaMode: 'BLEND' 的圖集（身體+透明魚鰭同貼圖），保留原本 opacity 與 alpha 通道
+    const isExplicitFin = matName.includes('fin') || matName.includes('tail');
+    const isAtlasBlend = !isExplicitFin && Boolean(std.transparent);
     const isBlueStripe =
       options.isNeonTetra &&
-      (matName.includes('blue') || matName.includes('stripe') || matName.includes('neon') || !isFin);
+      (matName.includes('blue') || matName.includes('stripe') || matName.includes('neon') || (!isExplicitFin && !matName.includes('eye')));
+
+    // 全部生物與水草皆採自然溫潤霧面材質（移除透明膠／冰塊反光），僅紅蓮燈藍線保留微弱虹彩反光
+    const roughness = isExplicitFin
+      ? 0.55
+      : Math.max(0.75, std.roughness ?? 0.82);
+    const clearcoat = 0.0;
+    const clearcoatRoughness = 1.0;
+    const envMapIntensity = isBlueStripe ? 0.55 : 0.25;
 
     const phys = new THREE.MeshPhysicalMaterial({
       color: std.color ? std.color.clone() : new THREE.Color(options.tintColor || '#ffffff'),
@@ -176,25 +219,48 @@ function upgradeMeshToPhysicalMaterial(
       emissive: std.emissive ? std.emissive.clone() : new THREE.Color('#000000'),
       emissiveMap: std.emissiveMap ?? null,
       emissiveIntensity: std.emissiveIntensity ?? 0,
-      roughness: isFin ? 0.18 : std.roughness !== undefined ? Math.min(0.65, std.roughness) : 0.3,
-      metalness: std.metalness ?? (isBlueStripe ? 0.25 : 0.05),
-      clearcoat: options.isFish ? 0.65 : 0.25,
-      clearcoatRoughness: 0.16,
-      transparent: isFin,
-      opacity: isFin ? 0.48 : std.opacity ?? 1.0,
-      transmission: isFin ? 0.35 : 0,
-      side: isFin || options.plantUniforms ? THREE.DoubleSide : THREE.FrontSide,
+      roughness,
+      metalness: isBlueStripe ? 0.15 : 0.0,
+      clearcoat,
+      clearcoatRoughness,
+      envMapIntensity,
+      transparent: isExplicitFin || isAtlasBlend,
+      opacity: isExplicitFin ? 0.5 : std.opacity ?? 1.0,
+      alphaTest: isAtlasBlend ? 0.05 : 0,
+      transmission: isExplicitFin ? 0.2 : 0,
+      side: isExplicitFin || isAtlasBlend || options.plantUniforms ? THREE.DoubleSide : THREE.FrontSide,
     });
 
     if (isBlueStripe) {
       // 燈魚金屬藍線虹彩反光（iridescence）
-      phys.iridescence = 1.0;
+      phys.iridescence = 0.85;
       phys.iridescenceIOR = 1.45;
       phys.iridescenceThicknessRange = [260, 520];
     }
 
-    if (options.swimUniforms) {
-      applyFishSwimShader(phys, options.swimUniforms);
+    // 若 GLB 本身已經帶骨骼游泳動畫（如 ArmatureAction），則改由 AnimationMixer 驅動，避免與 X 軸頂點著色器衝突
+    if (options.swimUniforms && !options.hasSkeletalAnim) {
+      // 依據每個網格自己的局部包圍盒自動計算 S 型擺尾軸向與比例振幅，避免縮放後的模型前後伸縮
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      const gBox = mesh.geometry.boundingBox;
+      if (gBox) {
+        const gSize = new THREE.Vector3();
+        gBox.getSize(gSize);
+        const alongZ = gSize.z > gSize.x * 1.15;
+        const bodyLen = alongZ ? gSize.z : gSize.x;
+        const headCoord = alongZ ? gBox.max.z : gBox.max.x;
+        const meshSwimUniforms: SwimShaderUniforms = {
+          ...options.swimUniforms,
+          uBodyLength: { value: Math.max(0.0001, bodyLen) },
+          uHeadCoord: { value: headCoord },
+          uSwimAmp: { value: bodyLen * 0.09 },
+          uAxisMode: { value: alongZ ? 1 : 0 },
+          uHeadDir: { value: 1 },
+        };
+        applyFishSwimShader(phys, meshSwimUniforms);
+      } else {
+        applyFishSwimShader(phys, options.swimUniforms);
+      }
     }
     if (options.plantUniforms) {
       applyPlantSwayShader(phys, options.plantUniforms, options.isHangingPlant);
@@ -212,18 +278,81 @@ function upgradeMeshToPhysicalMaterial(
 }
 
 /**
- * 依目標真實公分尺寸正規化 GLB 群組
+ * 計算僅包含 Mesh（排除燈光/攝影機/輔助節點）的精準包圍盒
  */
-function normalizeGroupToSize(group: THREE.Group, targetSize: number) {
-  const box = new THREE.Box3().setFromObject(group);
+function computeMeshOnlyBounds(root: THREE.Object3D): THREE.Box3 {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  const temp = new THREE.Box3();
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.geometry) return;
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+      if (mesh.geometry.boundingBox) {
+        temp.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+        box.union(temp);
+      }
+    }
+  });
+  return box;
+}
+
+/**
+ * 依目標真實公分尺寸正規化 GLB 群組，並自動將沿 Z 軸的魚體轉為朝 +X 軸游動
+ */
+function normalizeGroupToSize(
+  group: THREE.Group,
+  targetSize: number,
+  autoOrientFish = false,
+  rotationYOffset = 0
+) {
+  // 移除 Sketchfab 匯出時常夾帶的內建燈光與攝影機節點
+  const toRemove: THREE.Object3D[] = [];
+  group.traverse((obj) => {
+    const isLight = (obj as THREE.Light).isLight;
+    const isCam = (obj as THREE.Camera).isCamera;
+    const lowerName = (obj.name || '').toLowerCase();
+    if (isLight || isCam || lowerName === 'lamp' || lowerName.startsWith('camera')) {
+      toRemove.push(obj);
+    }
+  });
+  for (const obj of toRemove) {
+    obj.parent?.remove(obj);
+  }
+
+  let box = computeMeshOnlyBounds(group);
+  if (box.isEmpty()) {
+    box = new THREE.Box3().setFromObject(group);
+  }
+
   const size = new THREE.Vector3();
   const center = new THREE.Vector3();
   box.getSize(size);
   box.getCenter(center);
+
+  // 先縮放到目標尺寸
   const maxAxis = Math.max(size.x, size.y, size.z) || 1;
   const scale = targetSize / maxAxis;
   group.scale.multiplyScalar(scale);
-  group.position.sub(center.multiplyScalar(scale));
+
+  // 若是魚類且最長軸在 Z（常見於 Blender / Sketchfab 匯出），繞 Y 軸旋轉 90° 讓魚頭朝 +X
+  if (autoOrientFish && size.z > size.x * 1.3 && size.z > size.y) {
+    group.rotation.y += Math.PI / 2;
+  }
+
+  // 套用個別模型的水平旋轉校正（修正倒退游動／爬行）
+  if (rotationYOffset !== 0) {
+    group.rotation.y += rotationYOffset;
+  }
+
+  // 旋轉與縮放後重新置中
+  group.updateMatrixWorld(true);
+  const finalBox = computeMeshOnlyBounds(group);
+  if (!finalBox.isEmpty()) {
+    finalBox.getCenter(center);
+    group.position.sub(center);
+  }
 }
 
 /**
@@ -271,16 +400,19 @@ function createCleanPlaceholderMarker(
 }
 
 /**
- * 載入或建立生物實例（優先載入 GLB，找不到時使用乾淨佔位模型，回傳統一的群組與 S 型擺尾 Uniforms）
+ * 載入或建立生物實例（優先載入 GLB 並使用 SkeletonUtils.clone 與 AnimationMixer，找不到時使用乾淨佔位模型）
  */
 export async function instantiateLivestockAsset(
   item: LivestockItem,
   sharedTimeUniform: { value: number },
-  phase: number
+  phase: number,
+  assetCtx?: RealisticAssetContext
 ): Promise<{
   group: THREE.Group;
   status: AssetLoadStatus;
   filename: string;
+  mixer?: THREE.AnimationMixer;
+  tail?: THREE.Object3D;
 }> {
   const key = getLivestockModelKey(item);
   const manifest = REQUIRED_MODEL_MANIFEST.find((m) => m.key === key) || REQUIRED_MODEL_MANIFEST[2];
@@ -295,34 +427,60 @@ export async function instantiateLivestockAsset(
     ? {
         uTime: sharedTimeUniform,
         uSwimFreq: { value: item.category === 'cory' ? 7.5 : 10.5 },
-        uSwimAmp: { value: item.category === 'cory' ? 0.032 : 0.042 },
+        uSwimAmp: { value: manifest.targetSizeUnits * 0.09 },
         uPhase: { value: phase },
         uBodyLength: { value: manifest.targetSizeUnits },
-        uHeadX: { value: manifest.targetSizeUnits * 0.5 },
+        uHeadCoord: { value: manifest.targetSizeUnits * 0.5 },
+        uAxisMode: { value: 0 },
+        uHeadDir: { value: 1 },
       }
     : undefined;
 
-  const template = await loadGLBTemplate(manifest.filename);
+  const asset = await loadGLBTemplate(manifest.filename);
   const wrapper = new THREE.Group();
 
-  if (template) {
-    const cloned = template.clone(true);
-    normalizeGroupToSize(cloned, manifest.targetSizeUnits);
+  if (asset) {
+    const hasSkeletalAnim = asset.animations.length > 0;
+    const cloned = SkeletonUtils.clone(asset.scene) as THREE.Group;
+    normalizeGroupToSize(cloned, manifest.targetSizeUnits, isFish, manifest.rotationYOffset ?? 0);
     cloned.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         upgradeMeshToPhysicalMaterial(child as THREE.Mesh, {
           tintColor: item.colorHex,
           isNeonTetra: item.category === 'tetra',
+          isCory: item.category === 'cory',
           isFish,
+          hasSkeletalAnim,
           swimUniforms,
         });
       }
     });
     wrapper.add(cloned);
-    return { group: wrapper, status: 'loaded', filename: manifest.filename };
+
+    let mixer: THREE.AnimationMixer | undefined;
+    if (hasSkeletalAnim) {
+      mixer = new THREE.AnimationMixer(cloned);
+      const action = mixer.clipAction(asset.animations[0]);
+      action.timeScale = 1.0 + (phase % 0.35);
+      action.play();
+      mixer.setTime(phase % Math.max(0.5, asset.animations[0].duration || 1));
+    }
+
+    return { group: wrapper, status: 'loaded', filename: manifest.filename, mixer };
   }
 
-  // 找不到 GLB 時使用極簡佔位模型
+  // 找不到 GLB 時使用前晚的流線雕塑版模型作為暫用模型
+  if (assetCtx) {
+    const built = buildRealisticLivestockMesh(item, assetCtx);
+    wrapper.add(built.group);
+    return {
+      group: wrapper,
+      status: 'placeholder',
+      filename: manifest.filename,
+      tail: built.tail,
+    };
+  }
+
   const placeholder = createCleanPlaceholderMarker(item, manifest.targetSizeUnits, swimUniforms);
   wrapper.add(placeholder);
   return { group: wrapper, status: 'placeholder', filename: manifest.filename };
@@ -364,10 +522,10 @@ export async function instantiatePlantAsset(
   };
 
   if (manifest) {
-    const template = await loadGLBTemplate(manifest.filename);
-    if (template) {
-      const cloned = template.clone(true);
-      normalizeGroupToSize(cloned, manifest.targetSizeUnits);
+    const asset = await loadGLBTemplate(manifest.filename);
+    if (asset) {
+      const cloned = SkeletonUtils.clone(asset.scene) as THREE.Group;
+      normalizeGroupToSize(cloned, manifest.targetSizeUnits, false);
       cloned.traverse((child) => {
         if ((child as THREE.Mesh).isMesh) {
           upgradeMeshToPhysicalMaterial(child as THREE.Mesh, {

@@ -32,6 +32,7 @@ import type {
 } from '../types/aquarium';
 import { calculateTankVolumes } from '../utils/calculations';
 import {
+  createBlendedSubstrateTopTextures,
   createDriftwoodTextures,
   createNeriteSnailTexture,
   createRealisticSubstrateTextures,
@@ -78,6 +79,7 @@ interface Aquarium3DViewerProps {
 
 interface AnimatedSwimmer {
   group: THREE.Group;
+  tail?: THREE.Object3D;
   kind: 'fish' | 'cory' | 'shrimp' | 'snail';
   radius: number;
   speed: number;
@@ -397,6 +399,23 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       return materialCache.get(type)!;
     };
 
+    // 世界座標連續底砂起伏高度場（確保相鄰分區接縫平滑、完全不平整又無破洞）
+    const sampleSubstrateRipple = (wx: number, wz: number, type: SubstrateType) => {
+      const fine =
+        Math.sin(wx * 4.2 + wz * 2.1) * 0.016 +
+        Math.cos(wx * 8.5 - wz * 6.3) * 0.008 +
+        Math.sin(wx * 16.0 + wz * 13.7) * 0.004;
+      // 越靠後景略微堆高，呈現自然景深斜坡
+      const slope = Math.max(0, -wz / Math.max(0.1, innerW)) * 0.045;
+      const amp =
+        type === 'cory_river_sand' || type === 'white_sand'
+          ? 0.9
+          : type === 'aqua_soil'
+            ? 1.6
+            : 1.85;
+      return fine * amp + slope;
+    };
+
     const createTiledSubstrateBox = (
       segL: number,
       subH: number,
@@ -405,22 +424,37 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       centerZ: number,
       type: SubstrateType
     ) => {
-      const geo = new THREE.BoxGeometry(segL + 0.002, subH, segD + 0.002);
+      const segsX = Math.max(4, Math.round(segL * 10));
+      const segsZ = Math.max(2, Math.round(segD * 10));
+      const geo = new THREE.BoxGeometry(segL + 0.003, subH, segD + 0.003, segsX, 1, segsZ);
       const pos = geo.attributes.position;
       const norm = geo.attributes.normal;
       const uv = geo.attributes.uv;
       const density = type === 'cory_river_sand' || type === 'white_sand' ? 1.55 : 1.15;
+
       for (let i = 0; i < pos.count; i++) {
-        const wx = pos.getX(i) + centerX;
-        const wy = pos.getY(i) + subH / 2;
-        const wz = pos.getZ(i) + centerZ;
+        const lx = pos.getX(i);
+        const ly = pos.getY(i);
+        const lz = pos.getZ(i);
+        const wx = lx + centerX;
+        const wz = lz + centerZ;
         const ny = Math.abs(norm.getY(i));
         const nx = Math.abs(norm.getX(i));
+
+        // 僅位移上表面頂點形成自然起伏，底部保持貼合玻璃缸底
+        if (ly > 0) {
+          const offset = sampleSubstrateRipple(wx, wz, type);
+          pos.setY(i, ly + offset);
+        }
+
+        const wy = pos.getY(i) + subH / 2;
         if (ny > 0.5) uv.setXY(i, wx * density, wz * density);
         else if (nx > 0.5) uv.setXY(i, wz * density, wy * density);
         else uv.setXY(i, wx * density, wy * density);
       }
+      pos.needsUpdate = true;
       uv.needsUpdate = true;
+      geo.computeVertexNormals();
       return geo;
     };
 
@@ -537,13 +571,149 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       }
     }
 
+    // 單張「自然不規則混砂交界」高解析度起伏頂面層（蓋掉底層分區格子交界的直線切線，與實拍圖一致）
+    const hasAnySubstrate = cellGrid.some((c) => Boolean(c));
+    if (hasAnySubstrate) {
+      const blendedTop = createBlendedSubstrateTopTextures(cellGrid, gridCols, gridRows);
+      texturesToDispose.push(blendedTop.map, blendedTop.bumpMap);
+
+      const topGeo = new THREE.PlaneGeometry(innerL, innerW, 48, 30);
+      topGeo.rotateX(-Math.PI / 2);
+      const tPos = topGeo.attributes.position;
+      for (let i = 0; i < tPos.count; i++) {
+        const wx = tPos.getX(i);
+        const wz = tPos.getZ(i);
+        const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
+        const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
+        const cell = cellGrid[row * gridCols + col];
+        if (!cell) continue;
+        const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
+        tPos.setY(i, subH + 0.012 + sampleSubstrateRipple(wx, wz, cell.type));
+      }
+      tPos.needsUpdate = true;
+      topGeo.computeVertexNormals();
+
+      const topMat = new THREE.MeshPhysicalMaterial({
+        map: blendedTop.map,
+        bumpMap: blendedTop.bumpMap,
+        bumpScale: 0.04,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      const topOverlay = new THREE.Mesh(topGeo, topMat);
+      topOverlay.receiveShadow = true;
+      mainRoot.add(topOverlay);
+    }
+
+    // 僅在粗砂區（美國矽砂／大磯砂／黑土）灑上極細微真實比例顆粒；細川砂／白細砂保持純淨平滑砂面，不放石頭
+    const pebbleEntries: Array<{
+      x: number;
+      y: number;
+      z: number;
+      sx: number;
+      sy: number;
+      sz: number;
+      rx: number;
+      ry: number;
+      rz: number;
+      color: THREE.Color;
+    }> = [];
+    const silicaPalette = ['#ebe3d5', '#c8b89f', '#8f775c', '#544a42', '#d4a66a', '#7c7872', '#a87d52'];
+    const soilPalette = ['#2e2924', '#3d3630', '#24201c', '#4a423a'];
+    let seed = 1337;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+
+    for (let r = 0; r < gridRows; r++) {
+      for (let c = 0; c < gridCols; c++) {
+        const cell = cellGrid[r * gridCols + c];
+        if (!cell) continue;
+        // 細川砂／白細砂不放任何 3D 石頭顆粒
+        const isFineSand = cell.type === 'cory_river_sand' || cell.type === 'white_sand';
+        if (isFineSand) continue;
+
+        const subH = Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S));
+        const isCoarse = cell.type === 'american_silica' || cell.type === 'oiso_gravel';
+        const countPerCell = isCoarse ? 14 : 6;
+        const palette = isCoarse ? silicaPalette : soilPalette;
+
+        for (let k = 0; k < countPerCell; k++) {
+          const px = -innerL / 2 + (c + rand()) * cellW;
+          const pz = -innerW / 2 + (r + rand()) * cellD;
+          const surfaceY = subH + 0.01 + sampleSubstrateRipple(px, pz, cell.type);
+          // 依真實 1~2mm 美國矽砂比例微縮（約為原先的 1/4 大小）
+          const sizeBase = isCoarse ? 0.0055 + rand() * 0.005 : 0.007 + rand() * 0.005;
+
+          pebbleEntries.push({
+            x: px,
+            y: surfaceY + sizeBase * 0.2,
+            z: pz,
+            sx: sizeBase * (0.9 + rand() * 0.55),
+            sy: sizeBase * (0.45 + rand() * 0.35),
+            sz: sizeBase * (0.85 + rand() * 0.5),
+            rx: rand() * Math.PI,
+            ry: rand() * Math.PI,
+            rz: rand() * Math.PI,
+            color: new THREE.Color(palette[Math.floor(rand() * palette.length)]),
+          });
+        }
+      }
+    }
+
+    if (pebbleEntries.length > 0) {
+      const pebbleGeo = new THREE.DodecahedronGeometry(1, 0);
+      const pebbleMat = new THREE.MeshPhysicalMaterial({
+        roughness: 0.82,
+        metalness: 0.02,
+      });
+      const pebbleMesh = new THREE.InstancedMesh(pebbleGeo, pebbleMat, pebbleEntries.length);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < pebbleEntries.length; i++) {
+        const p = pebbleEntries[i];
+        dummy.position.set(p.x, p.y, p.z);
+        dummy.rotation.set(p.rx, p.ry, p.rz);
+        dummy.scale.set(p.sx, p.sy, p.sz);
+        dummy.updateMatrix();
+        pebbleMesh.setMatrixAt(i, dummy.matrix);
+        pebbleMesh.setColorAt(i, p.color);
+      }
+      pebbleMesh.instanceMatrix.needsUpdate = true;
+      if (pebbleMesh.instanceColor) pebbleMesh.instanceColor.needsUpdate = true;
+      pebbleMesh.castShadow = true;
+      pebbleMesh.receiveShadow = true;
+      mainRoot.add(pebbleMesh);
+    }
+
+    // 計算與玻璃缸體一致的圓弧內角半徑（確保水體、水面、彎月線、焦散都貼合弧形前玻璃）
+    const glassCornerR = Math.min(L, W) * 0.16;
+    const innerCornerR = Math.max(0.02, glassCornerR - 0.03);
+    const waterL = innerL - 0.01;
+    const waterW = innerW - 0.01;
+
     // GLSL 真焦散光網動畫（波紋干涉，非圓圈）
     const causticsMat = createCausticsShaderMaterial();
-    const causticsPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04),
-      causticsMat
-    );
-    causticsPlane.rotation.x = -Math.PI / 2;
+    const causticsGeo =
+      tank.shape === 'curved'
+        ? createCurvedSurfaceGeometry(innerL - 0.04, innerW - 0.04, Math.max(0.02, glassCornerR - 0.045))
+        : new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04);
+    if (tank.shape === 'curved') {
+      // ShapeGeometry 已在 XZ 平面上，需重新計算 0~1 UV 供焦散 Shader 使用
+      const pos = causticsGeo.attributes.position;
+      const uvs = causticsGeo.attributes.uv;
+      for (let i = 0; i < pos.count; i++) {
+        uvs.setXY(
+          i,
+          (pos.getX(i) + (innerL - 0.04) / 2) / (innerL - 0.04),
+          (pos.getZ(i) + (innerW - 0.04) / 2) / (innerW - 0.04)
+        );
+      }
+      uvs.needsUpdate = true;
+    } else {
+      causticsGeo.rotateX(-Math.PI / 2);
+    }
+    const causticsPlane = new THREE.Mesh(causticsGeo, causticsMat);
     causticsPlane.position.set(0, maxSubH + 0.016, 0);
     mainRoot.add(causticsPlane);
 
@@ -553,8 +723,12 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const waterTopY = Math.max(maxSubH + 0.15, H - marginUnits - dropUnits);
     const waterHeight = Math.max(0.1, waterTopY - maxSubH);
 
+    const waterBodyGeo =
+      tank.shape === 'curved'
+        ? createCurvedTankGeometry(waterL, waterHeight, waterW, innerCornerR)
+        : new THREE.BoxGeometry(waterL, waterHeight, waterW);
     const waterBody = new THREE.Mesh(
-      new THREE.BoxGeometry(innerL - 0.01, waterHeight, innerW - 0.01),
+      waterBodyGeo,
       new THREE.MeshPhysicalMaterial({
         color: '#0d7a8a',
         transparent: true,
@@ -566,8 +740,16 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     waterBody.position.set(0, maxSubH + waterHeight / 2, 0);
     mainRoot.add(waterBody);
 
+    const waterSurfaceGeo =
+      tank.shape === 'curved'
+        ? createCurvedSurfaceGeometry(waterL, waterW, innerCornerR)
+        : (() => {
+            const g = new THREE.PlaneGeometry(waterL, waterW, 16, 10);
+            g.rotateX(-Math.PI / 2);
+            return g;
+          })();
     const waterSurface = new THREE.Mesh(
-      new THREE.PlaneGeometry(innerL - 0.01, innerW - 0.01, 16, 10),
+      waterSurfaceGeo,
       new THREE.MeshPhysicalMaterial({
         color: '#b8f1f8',
         transparent: true,
@@ -578,17 +760,22 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         side: THREE.DoubleSide,
       })
     );
-    waterSurface.rotation.x = -Math.PI / 2;
     waterSurface.position.set(0, waterTopY, 0);
     mainRoot.add(waterSurface);
 
+    const meniscusPts =
+      tank.shape === 'curved'
+        ? createCurvedTankShape(waterL, waterW, innerCornerR)
+            .getPoints(16)
+            .map((p) => new THREE.Vector3(p.x, waterTopY, -p.y))
+        : [
+            new THREE.Vector3(-waterL / 2, waterTopY, -waterW / 2),
+            new THREE.Vector3(waterL / 2, waterTopY, -waterW / 2),
+            new THREE.Vector3(waterL / 2, waterTopY, waterW / 2),
+            new THREE.Vector3(-waterL / 2, waterTopY, waterW / 2),
+          ];
     const meniscus = new THREE.LineLoop(
-      new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(-innerL / 2, waterTopY, -innerW / 2),
-        new THREE.Vector3(innerL / 2, waterTopY, -innerW / 2),
-        new THREE.Vector3(innerL / 2, waterTopY, innerW / 2),
-        new THREE.Vector3(-innerL / 2, waterTopY, innerW / 2),
-      ]),
+      new THREE.BufferGeometry().setFromPoints(meniscusPts),
       new THREE.LineBasicMaterial({ color: '#d6f8ff', transparent: true, opacity: 0.65 })
     );
     mainRoot.add(meniscus);
@@ -779,6 +966,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
 
     // 3. 透過 GLTFLoader 非同步載入全部生物（禁止基本幾何體拼裝生物，缺檔以佔位模型呈現）
     const swimmers: AnimatedSwimmer[] = [];
+    const mixers: THREE.AnimationMixer[] = [];
     const activeLivestock = livestock.filter((l) => l.status !== 'deceased' && l.count > 0);
     for (const item of activeLivestock) {
       const visualCount = Math.min(item.count, item.category === 'shrimp' ? 6 : 5);
@@ -855,7 +1043,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
             group: holder,
             kind: isCory ? 'cory' : isShrimp ? 'shrimp' : 'fish',
             radius,
-            speed: isShrimp ? 0.16 : isCory ? 0.26 : 0.38 + Math.random() * 0.18,
+            speed: isShrimp ? 0.42 : isCory ? 0.26 : 0.38 + Math.random() * 0.18,
             phase,
             baseY,
             bounds: { minX, maxX, minY, maxY, minZ, maxZ },
@@ -865,22 +1053,25 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
             currentYaw: Math.atan2(-dirZ, dirX),
             forageTimer: isCory ? 1.5 + Math.random() * 3.0 : undefined,
             isPecking: false,
-            crawlState: isShrimp ? 'walking' : undefined,
-            crawlTimer: isShrimp ? 1.5 + Math.random() * 3.0 : undefined,
+            crawlState: isShrimp ? (Math.random() > 0.4 ? 'resting' : 'walking') : undefined,
+            crawlTimer: isShrimp ? 1.8 + Math.random() * 3.2 : undefined,
             crawlTarget: isShrimp
               ? new THREE.Vector3(
                   minX + Math.random() * (maxX - minX),
-                  baseY,
+                  minY + Math.random() * Math.max(0.2, maxY - minY),
                   minZ + Math.random() * (maxZ - minZ)
                 )
               : undefined,
           });
         }
 
-        instantiateLivestockAsset(item, sharedTimeUniform, phase).then(
-          ({ group, status, filename }) => {
+        const swimmerRef = swimmers[swimmers.length - 1];
+        instantiateLivestockAsset(item, sharedTimeUniform, phase, assetCtx).then(
+          ({ group, status, filename, mixer, tail }) => {
             if (disposed) return;
             holder.add(group);
+            if (mixer) mixers.push(mixer);
+            if (tail && swimmerRef) swimmerRef.tail = tail;
             setAssetStatuses((prev) =>
               prev[filename] === status ? prev : { ...prev, [filename]: status }
             );
@@ -980,8 +1171,17 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const cWaterTopY = Math.max(cMaxSubH + 0.15, compH - (cTank.waterMarginCm ?? 2) * S);
       const cWaterH = Math.max(0.1, cWaterTopY - cMaxSubH);
 
+      const cWaterGeo =
+        cTank.shape === 'curved'
+          ? createCurvedTankGeometry(
+              cInnerL - 0.01,
+              cWaterH,
+              cInnerW - 0.01,
+              Math.max(0.02, Math.min(compL, compW) * 0.16 - 0.03)
+            )
+          : new THREE.BoxGeometry(cInnerL - 0.01, cWaterH, cInnerW - 0.01);
       const cWater = new THREE.Mesh(
-        new THREE.BoxGeometry(cInnerL - 0.01, cWaterH, cInnerW - 0.01),
+        cWaterGeo,
         new THREE.MeshPhysicalMaterial({
           color: '#0d7a8a',
           transparent: true,
@@ -1157,8 +1357,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.getElapsedTime();
 
-      // 更新所有 GLSL Shader 時間 Uniform（魚類 S 型擺尾、水草搖曳、焦散與 God Rays）
+      // 更新所有 GLSL Shader 時間 Uniform 與 GLB 骨骼動畫（AnimationMixer）
       sharedTimeUniform.value = elapsed;
+      for (const m of mixers) {
+        m.update(dt);
+      }
       causticsMat.uniforms.uTime.value = elapsed;
       godRayMat.uniforms.uTime.value = elapsed;
       waterSurface.position.y = waterTopY + Math.sin(elapsed * 2.0) * 0.008;
@@ -1218,6 +1421,33 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
               b.dirX -= nx * strength;
               b.dirZ -= nz * strength;
               if (b.kind === 'fish') b.dirY -= ny * strength * 0.6;
+            }
+
+            const triggerShrimpTakeoff = (shrimp: AnimatedSwimmer, awayX: number, awayZ: number) => {
+              if (shrimp.kind !== 'shrimp' || shrimp.crawlState !== 'resting') return;
+              shrimp.crawlState = 'walking';
+              shrimp.crawlTimer = 2.6;
+              shrimp.crawlTarget = new THREE.Vector3(
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.x + awayX * 0.65 + (Math.random() - 0.5) * 0.4,
+                  shrimp.bounds.minX,
+                  shrimp.bounds.maxX
+                ),
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.y + 0.25 + Math.random() * 0.45,
+                  shrimp.bounds.minY,
+                  shrimp.bounds.maxY
+                ),
+                THREE.MathUtils.clamp(
+                  shrimp.group.position.z + awayZ * 0.65 + (Math.random() - 0.5) * 0.4,
+                  shrimp.bounds.minZ,
+                  shrimp.bounds.maxZ
+                )
+              );
+            };
+            if (dist < minSep * 1.25) {
+              triggerShrimpTakeoff(a, nx, nz);
+              triggerShrimpTakeoff(b, -nx, -nz);
             }
 
             if (dist < minSep) {
@@ -1304,46 +1534,73 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         }
 
         if (s.kind === 'shrimp') {
-          // 香吉士蝦：以步足在底砂表面爬行覓食＋停頓啃藻
+          // 米蝦直升機式 3D 移動與停頓：原地停頓 1.8~5 秒 ↔ 往任意高度與角度斜向起飛、接近時減速懸停降落
           s.crawlTimer = (s.crawlTimer ?? 2) - dt;
           if (s.crawlState === 'resting') {
-            s.group.position.y = s.baseY;
             s.group.rotation.z = THREE.MathUtils.lerp(s.group.rotation.z, 0, Math.min(1, dt * 6));
             if (s.crawlTimer <= 0) {
               s.crawlState = 'walking';
               s.crawlTimer = 3.5;
               let tx = s.group.position.x;
+              let ty = s.group.position.y;
               let tz = s.group.position.z;
-              for (let attempt = 0; attempt < 12; attempt++) {
+              for (let attempt = 0; attempt < 15; attempt++) {
+                const landOnBottom = Math.random() < 0.55;
+                ty = landOnBottom
+                  ? s.bounds.minY + Math.random() * 0.08
+                  : s.bounds.minY + Math.random() * Math.max(0.2, s.bounds.maxY - s.bounds.minY);
                 tx = s.bounds.minX + Math.random() * (s.bounds.maxX - s.bounds.minX);
                 tz = s.bounds.minZ + Math.random() * (s.bounds.maxZ - s.bounds.minZ);
-                if (!isInsideObstacle(tx, s.baseY, tz, s.radius + 0.08)) break;
+                if (!isInsideObstacle(tx, ty, tz, s.radius + 0.08)) break;
               }
-              s.crawlTarget = new THREE.Vector3(tx, s.baseY, tz);
+              s.crawlTarget = new THREE.Vector3(tx, ty, tz);
             }
           } else {
             const target = s.crawlTarget ?? s.group.position;
-            const dx = target.x - s.group.position.x;
-            const dz = target.z - s.group.position.z;
-            const dist = Math.hypot(dx, dz);
-            if (dist < 0.08 || (s.crawlTimer ?? 0) <= 0) {
-              s.crawlState = 'resting';
-              s.crawlTimer = 1.6 + Math.random() * 2.8;
-            } else {
-              const inv = 1 / dist;
-              s.dirX = THREE.MathUtils.lerp(s.dirX, dx * inv, Math.min(1, dt * 5));
-              s.dirZ = THREE.MathUtils.lerp(s.dirZ, dz * inv, Math.min(1, dt * 5));
-              s.group.position.x = THREE.MathUtils.clamp(s.group.position.x + s.dirX * s.speed * dt, s.bounds.minX, s.bounds.maxX);
-              s.group.position.z = THREE.MathUtils.clamp(s.group.position.z + s.dirZ * s.speed * dt, s.bounds.minZ, s.bounds.maxZ);
-              // 步足細微爬行韻律
-              s.group.position.y = s.baseY + Math.abs(Math.sin(elapsed * 16 + s.phase)) * 0.008;
+            const toX = target.x - s.group.position.x;
+            const toY = target.y - s.group.position.y;
+            const toZ = target.z - s.group.position.z;
+            const distToTarget = Math.hypot(toX, toY, toZ);
 
-              const targetYaw = Math.atan2(-s.dirZ, s.dirX);
-              let diff = targetYaw - s.currentYaw;
-              while (diff > Math.PI) diff -= Math.PI * 2;
-              while (diff < -Math.PI) diff += Math.PI * 2;
-              s.currentYaw += diff * Math.min(1, dt * 8);
-              s.group.rotation.y = s.currentYaw;
+            if (distToTarget < 0.08 || (s.crawlTimer ?? 0) <= 0) {
+              s.crawlState = 'resting';
+              s.crawlTimer = 1.8 + Math.random() * 3.2;
+              s.dirX = 0;
+              s.dirY = 0;
+              s.dirZ = 0;
+            } else {
+              const inv = 1 / distToTarget;
+              s.dirX = THREE.MathUtils.lerp(s.dirX, toX * inv, Math.min(1, dt * 4));
+              s.dirY = THREE.MathUtils.lerp(s.dirY, toY * inv, Math.min(1, dt * 4));
+              s.dirZ = THREE.MathUtils.lerp(s.dirZ, toZ * inv, Math.min(1, dt * 4));
+
+              const cruiseSpeed = s.speed * Math.min(1, distToTarget * 2.2 + 0.25);
+              s.group.position.x = THREE.MathUtils.clamp(
+                s.group.position.x + s.dirX * cruiseSpeed * dt,
+                s.bounds.minX,
+                s.bounds.maxX
+              );
+              s.group.position.y = THREE.MathUtils.clamp(
+                s.group.position.y + s.dirY * cruiseSpeed * dt,
+                s.bounds.minY,
+                s.bounds.maxY
+              );
+              s.group.position.z = THREE.MathUtils.clamp(
+                s.group.position.z + s.dirZ * cruiseSpeed * dt,
+                s.bounds.minZ,
+                s.bounds.maxZ
+              );
+
+              if (Math.hypot(s.dirX, s.dirZ) > 0.05) {
+                const targetYaw = Math.atan2(-s.dirZ, s.dirX);
+                let diff = targetYaw - s.currentYaw;
+                while (diff > Math.PI) diff -= Math.PI * 2;
+                while (diff < -Math.PI) diff += Math.PI * 2;
+                s.currentYaw += diff * Math.min(1, dt * 7);
+                s.group.rotation.y = s.currentYaw;
+              }
+              const targetPitch = THREE.MathUtils.clamp(s.dirY * 0.45, -0.35, 0.45);
+              s.group.rotation.z = THREE.MathUtils.lerp(s.group.rotation.z, targetPitch, Math.min(1, dt * 6));
             }
           }
           continue;
@@ -1396,7 +1653,11 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
         s.currentYaw += diff * Math.min(1, dt * 6);
-        s.group.rotation.y = s.currentYaw;
+        s.group.rotation.y = s.currentYaw + (s.tail ? Math.sin(elapsed * 9 + s.phase) * 0.04 : 0);
+
+        if (s.tail) {
+          s.tail.rotation.y = Math.sin(elapsed * 13 + s.phase) * 0.42;
+        }
       }
 
       controls.update();
@@ -1423,6 +1684,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
+      for (const m of mixers) m.stopAllAction();
       currentEnvRT?.dispose();
       pmremGenerator.dispose();
       causticsMat.dispose();
@@ -1766,7 +2028,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
   );
 };
 
-function createCurvedTankGeometry(length: number, height: number, width: number, radius: number) {
+function createCurvedTankShape(length: number, width: number, radius: number) {
   const halfL = length / 2;
   const halfW = width / 2;
   const r = Math.min(radius, halfL * 0.38, halfW * 0.45);
@@ -1779,7 +2041,18 @@ function createCurvedTankGeometry(length: number, height: number, width: number,
   shape.lineTo(-halfL + r, -halfW);
   shape.quadraticCurveTo(-halfL, -halfW, -halfL, -halfW + r);
   shape.lineTo(-halfL, halfW);
+  return shape;
+}
 
+function createCurvedSurfaceGeometry(length: number, width: number, radius: number) {
+  const shape = createCurvedTankShape(length, width, radius);
+  const geo = new THREE.ShapeGeometry(shape, 16);
+  geo.rotateX(-Math.PI / 2);
+  return geo;
+}
+
+function createCurvedTankGeometry(length: number, height: number, width: number, radius: number) {
+  const shape = createCurvedTankShape(length, width, radius);
   const geo = new THREE.ExtrudeGeometry(shape, {
     depth: height,
     bevelEnabled: false,

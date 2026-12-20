@@ -6,12 +6,13 @@ export interface SwimShaderUniforms {
   uSwimAmp: { value: number };
   uPhase: { value: number };
   uBodyLength: { value: number };
-  uHeadX: { value: number };
+  uHeadCoord: { value: number };
+  uAxisMode: { value: number }; // 0 = 頭尾沿 X / 左右擺 Z；1 = 頭尾沿 Z / 左右擺 X
+  uHeadDir: { value: number }; // +1 = 頭在正方向；-1 = 頭在負方向
 }
 
 /**
- * 魚類 S 型擺尾 Vertex Shader（振幅從頭到尾呈指數遞增）
- * 假設模型頭朝 +X、尾朝 -X，擺動沿 Z 軸
+ * 魚類 S 型擺尾 Vertex Shader（自動適配模型原始局部座標尺度與頭尾軸向，振幅從頭到尾遞增）
  */
 export function applyFishSwimShader(
   material: THREE.MeshPhysicalMaterial,
@@ -23,7 +24,9 @@ export function applyFishSwimShader(
     shader.uniforms.uSwimAmp = uniforms.uSwimAmp;
     shader.uniforms.uPhase = uniforms.uPhase;
     shader.uniforms.uBodyLength = uniforms.uBodyLength;
-    shader.uniforms.uHeadX = uniforms.uHeadX;
+    shader.uniforms.uHeadCoord = uniforms.uHeadCoord;
+    shader.uniforms.uAxisMode = uniforms.uAxisMode;
+    shader.uniforms.uHeadDir = uniforms.uHeadDir;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -34,20 +37,27 @@ export function applyFishSwimShader(
         uniform float uSwimAmp;
         uniform float uPhase;
         uniform float uBodyLength;
-        uniform float uHeadX;`
+        uniform float uHeadCoord;
+        uniform float uAxisMode;
+        uniform float uHeadDir;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        float headToTail = clamp((uHeadX - transformed.x) / max(0.001, uBodyLength), 0.0, 1.0);
+        float longPos = uAxisMode > 0.5 ? transformed.z : transformed.x;
+        float distFromHead = (uHeadCoord - longPos) * uHeadDir;
+        float headToTail = clamp(distFromHead / max(0.0001, uBodyLength), 0.0, 1.0);
         float waveAmp = pow(headToTail, 1.65) * uSwimAmp;
         float wave = sin(uTime * uSwimFreq - headToTail * 5.2 + uPhase);
-        transformed.z += wave * waveAmp;
-        transformed.x -= abs(wave) * waveAmp * 0.12;`
+        if (uAxisMode > 0.5) {
+          transformed.x += wave * waveAmp;
+        } else {
+          transformed.z += wave * waveAmp;
+        }`
       );
   };
   material.customProgramCacheKey = () =>
-    `fish-swim-${uniforms.uSwimFreq.value.toFixed(1)}-${uniforms.uBodyLength.value.toFixed(2)}`;
+    `fish-swim-v2-${uniforms.uAxisMode.value}-${uniforms.uHeadDir.value}`;
   material.needsUpdate = true;
 }
 

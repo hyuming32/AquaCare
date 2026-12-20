@@ -30,37 +30,29 @@ export function createRealisticSubstrateTextures(type: SubstrateType): Substrate
   bctx.fillRect(0, 0, size, size);
 
   if (type === 'american_silica') {
-    // 美國矽砂：明顯的多色粗礫石（白、米、棕、深灰、黑、琥珀），帶邊緣立體明暗
-    ctx.fillStyle = '#5e5346';
+    // 美國矽砂：細緻多色小砂礫（約 1~2.5mm 比例，貼合實拍）
+    ctx.fillStyle = '#756656';
     ctx.fillRect(0, 0, size, size);
-    const palette = ['#ebe3d5', '#c8b89f', '#8f775c', '#453c35', '#d4a66a', '#6d6a66', '#f5f0e6', '#a87d52'];
-    for (let i = 0; i < 1600; i++) {
+    const palette = ['#ebe3d5', '#c8b89f', '#8f775c', '#4f463d', '#d4a66a', '#7c7872', '#f2ece1', '#a87d52'];
+    for (let i = 0; i < 6500; i++) {
       const x = Math.random() * size;
       const y = Math.random() * size;
-      const rx = 4 + Math.random() * 7;
-      const ry = 3 + Math.random() * 5.5;
+      const rx = 1.6 + Math.random() * 2.5;
+      const ry = 1.3 + Math.random() * 2.0;
       const rot = Math.random() * Math.PI;
       const col = palette[Math.floor(Math.random() * palette.length)];
 
-      // 礫石暗底邊
-      ctx.fillStyle = 'rgba(20,16,12,0.45)';
+      ctx.fillStyle = 'rgba(20,16,12,0.32)';
       ctx.beginPath();
-      ctx.ellipse(x + 1.2, y + 1.2, rx, ry, rot, 0, Math.PI * 2);
+      ctx.ellipse(x + 0.6, y + 0.6, rx, ry, rot, 0, Math.PI * 2);
       ctx.fill();
 
-      // 礫石本體
       ctx.fillStyle = col;
       ctx.beginPath();
       ctx.ellipse(x, y, rx, ry, rot, 0, Math.PI * 2);
       ctx.fill();
 
-      // 礫石高光點
-      ctx.fillStyle = 'rgba(255,255,255,0.22)';
-      ctx.beginPath();
-      ctx.ellipse(x - rx * 0.25, y - ry * 0.25, rx * 0.4, ry * 0.35, rot, 0, Math.PI * 2);
-      ctx.fill();
-
-      const h = 140 + Math.floor(Math.random() * 115);
+      const h = 135 + Math.floor(Math.random() * 120);
       bctx.fillStyle = `rgb(${h},${h},${h})`;
       bctx.beginPath();
       bctx.ellipse(x, y, rx * 0.9, ry * 0.9, rot, 0, Math.PI * 2);
@@ -355,4 +347,126 @@ export function createNeriteSnailTexture(): THREE.CanvasTexture {
   tex.wrapT = THREE.RepeatWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+/**
+ * 依據整個魚缸的底砂方格配置，生成一張「交界處自然不規則混砂過渡」的無縫高解析度頂面彩圖與凹凸貼圖
+ * 徹底消除不同底砂之間的筆直切線
+ */
+export function createBlendedSubstrateTopTextures(
+  cellGrid: Array<{ type: SubstrateType; depthCm: number } | null>,
+  gridCols: number,
+  gridRows: number
+): SubstrateTexturePair {
+  const width = 512;
+  const height = 320;
+
+  // 先各自準備每個有出現的底砂類型的高清像素來源
+  const uniqueTypes = Array.from(
+    new Set(cellGrid.filter((c): c is { type: SubstrateType; depthCm: number } => Boolean(c)).map((c) => c.type))
+  );
+  const sourceColor = new Map<SubstrateType, Uint8ClampedArray>();
+  const sourceBump = new Map<SubstrateType, Uint8ClampedArray>();
+  const tileSize = 256;
+
+  const tempCanvas = document.createElement('canvas');
+  tempCanvas.width = tileSize;
+  tempCanvas.height = tileSize;
+  const tctx = tempCanvas.getContext('2d')!;
+
+  for (const t of uniqueTypes) {
+    const pair = createRealisticSubstrateTextures(t);
+    tctx.drawImage(pair.map.image as HTMLCanvasElement, 0, 0, tileSize, tileSize);
+    sourceColor.set(t, tctx.getImageData(0, 0, tileSize, tileSize).data);
+    tctx.drawImage(pair.bumpMap.image as HTMLCanvasElement, 0, 0, tileSize, tileSize);
+    sourceBump.set(t, tctx.getImageData(0, 0, tileSize, tileSize).data);
+    pair.map.dispose();
+    pair.bumpMap.dispose();
+  }
+
+  const outColorCanvas = document.createElement('canvas');
+  outColorCanvas.width = width;
+  outColorCanvas.height = height;
+  const outCtx = outColorCanvas.getContext('2d')!;
+  const outImg = outCtx.createImageData(width, height);
+
+  const outBumpCanvas = document.createElement('canvas');
+  outBumpCanvas.width = width;
+  outBumpCanvas.height = height;
+  const outBctx = outBumpCanvas.getContext('2d')!;
+  const outBimg = outBctx.createImageData(width, height);
+
+  // 簡易連續確定性 2D 雜訊，用來扭曲交界線形成不規則自然過渡
+  const hash2 = (x: number, y: number) => {
+    const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  };
+  const smoothNoise = (x: number, y: number) => {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash2(ix, iy);
+    const b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1);
+    const d = hash2(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  };
+  const fbm = (x: number, y: number) =>
+    smoothNoise(x, y) * 0.55 +
+    smoothNoise(x * 2.1 + 13.7, y * 2.1 + 7.3) * 0.3 +
+    smoothNoise(x * 4.7 + 31.1, y * 4.7 + 19.9) * 0.15;
+
+  const fallbackType = uniqueTypes[0] || 'cory_river_sand';
+
+  for (let py = 0; py < height; py++) {
+    const v = py / height;
+    for (let px = 0; px < width; px++) {
+      const u = px / width;
+
+      // 多頻雜訊扭曲取樣座標（大波浪＋中波浪＋細砂粒飛散），製造交界處不均勻互蓋效果
+      const warpX = (fbm(u * 10, v * 8) - 0.5) * 0.11 + (hash2(px * 0.5, py * 0.5) - 0.5) * 0.025;
+      const warpY = (fbm(u * 9 + 5.2, v * 11 + 3.4) - 0.5) * 0.08 + (hash2(px * 0.5 + 9, py * 0.5 + 4) - 0.5) * 0.02;
+
+      const su = Math.max(0, Math.min(0.999, u + warpX));
+      const sv = Math.max(0, Math.min(0.999, v + warpY));
+      const col = Math.floor(su * gridCols);
+      const row = Math.floor(sv * gridRows);
+      const chosen = cellGrid[row * gridCols + col]?.type ?? fallbackType;
+
+      // 從該底砂高解析度貼圖平鋪取樣
+      const density = chosen === 'cory_river_sand' || chosen === 'white_sand' ? 2.1 : 1.7;
+      const tx = Math.floor(((u * density) % 1) * tileSize);
+      const ty = Math.floor(((v * density) % 1) * tileSize);
+      const tIdx = (ty * tileSize + tx) * 4;
+      const oIdx = (py * width + px) * 4;
+
+      const cData = sourceColor.get(chosen)!;
+      const bData = sourceBump.get(chosen)!;
+
+      outImg.data[oIdx] = cData[tIdx];
+      outImg.data[oIdx + 1] = cData[tIdx + 1];
+      outImg.data[oIdx + 2] = cData[tIdx + 2];
+      outImg.data[oIdx + 3] = 255;
+
+      outBimg.data[oIdx] = bData[tIdx];
+      outBimg.data[oIdx + 1] = bData[tIdx + 1];
+      outBimg.data[oIdx + 2] = bData[tIdx + 2];
+      outBimg.data[oIdx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  outBctx.putImageData(outBimg, 0, 0);
+
+  const map = new THREE.CanvasTexture(outColorCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+
+  const bumpMap = new THREE.CanvasTexture(outBumpCanvas);
+  bumpMap.anisotropy = 8;
+
+  return { map, bumpMap };
 }
