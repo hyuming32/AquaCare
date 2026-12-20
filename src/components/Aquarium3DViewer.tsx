@@ -692,14 +692,15 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     const waterL = innerL - 0.01;
     const waterW = innerW - 0.01;
 
-    // GLSL 真焦散光網動畫（波紋干涉，非圓圈）
+    // GLSL 真焦散光網動畫：與底砂共用同一套 3D 高度場起伏，避免平鋪切穿底砂造成「小水攤」錯覺
     const causticsMat = createCausticsShaderMaterial();
+    causticsMat.uniforms.uIntensity.value = 0.14;
     const causticsGeo =
       tank.shape === 'curved'
         ? createCurvedSurfaceGeometry(innerL - 0.04, innerW - 0.04, Math.max(0.02, glassCornerR - 0.045))
-        : new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04);
+        : new THREE.PlaneGeometry(innerL - 0.04, innerW - 0.04, 48, 30);
+
     if (tank.shape === 'curved') {
-      // ShapeGeometry 已在 XZ 平面上，需重新計算 0~1 UV 供焦散 Shader 使用
       const pos = causticsGeo.attributes.position;
       const uvs = causticsGeo.attributes.uv;
       for (let i = 0; i < pos.count; i++) {
@@ -713,8 +714,27 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     } else {
       causticsGeo.rotateX(-Math.PI / 2);
     }
+
+    // 將焦散網格頂點精準貼合底砂 3D 起伏表面上方 +0.008
+    {
+      const cPos = causticsGeo.attributes.position;
+      for (let i = 0; i < cPos.count; i++) {
+        const wx = cPos.getX(i);
+        const wz = cPos.getZ(i);
+        const col = Math.max(0, Math.min(gridCols - 1, Math.floor(((wx + innerL / 2) / innerL) * gridCols)));
+        const row = Math.max(0, Math.min(gridRows - 1, Math.floor(((wz + innerW / 2) / innerW) * gridRows)));
+        const cell = cellGrid[row * gridCols + col];
+        const baseY = cell
+          ? Math.max(0.05, Math.min(H * 0.45, cell.depthCm * S)) + 0.012 + sampleSubstrateRipple(wx, wz, cell.type)
+          : maxSubH + 0.012;
+        cPos.setY(i, baseY + 0.008);
+      }
+      cPos.needsUpdate = true;
+      causticsGeo.computeVertexNormals();
+    }
+
     const causticsPlane = new THREE.Mesh(causticsGeo, causticsMat);
-    causticsPlane.position.set(0, maxSubH + 0.016, 0);
+    causticsPlane.position.set(0, 0, 0);
     mainRoot.add(causticsPlane);
 
     // 藍綠透光水體與水面
