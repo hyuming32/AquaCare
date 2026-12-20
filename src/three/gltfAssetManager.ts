@@ -21,7 +21,7 @@ export interface RequiredModelEntry {
   filename: string;
   path: string;
   label: string;
-  kind: 'livestock' | 'plant' | 'hdri';
+  kind: 'livestock' | 'plant' | 'equipment' | 'hdri';
   targetSizeUnits: number; // 1 unit = 10 cm
   rotationYOffset?: number; // 個別模型水平旋轉校正（弧度），修正朝向相反
 }
@@ -112,6 +112,31 @@ export const REQUIRED_MODEL_MANIFEST: RequiredModelEntry[] = [
     label: '羽毛草／水羅蘭（缺檔時以 Instanced 羽葉＋水流 Shader 呈現）',
     kind: 'plant',
     targetSizeUnits: 0.95,
+  },
+  // 設備 GLB（Rhino 匯出實物模型）
+  {
+    key: 'ky300',
+    filename: 'ky300.glb',
+    path: 'public/models/ky300.glb',
+    label: '酷魚 KY-300 外掛過濾器（12×8.6×17.5 cm）',
+    kind: 'equipment',
+    targetSizeUnits: 1.75,
+  },
+  {
+    key: 'light',
+    filename: 'light.glb',
+    path: 'public/models/light.glb',
+    label: '1.2 尺 LED 跨燈',
+    kind: 'equipment',
+    targetSizeUnits: 4.0,
+  },
+  {
+    key: 'fan',
+    filename: 'fan.glb',
+    path: 'public/models/fan.glb',
+    label: 'Up-D337 散熱風扇（16.2×8.5×3.2 cm）',
+    kind: 'equipment',
+    targetSizeUnits: 1.62,
   },
   // HDRI 環境光
   {
@@ -1318,4 +1343,195 @@ export async function instantiatePlantAsset(
   g.add(instancedLeaves);
 
   return { group: g, status: 'placeholder', filename: manifest?.filename ?? null };
+}
+
+export interface EquipmentGLBSpec {
+  filename: 'ky300.glb' | 'light.glb' | 'fan.glb';
+  label: string;
+  /** 實際硬體尺寸（cm，供 Box3 檢核比對用；不強行縮放猜測） */
+  expectedCm?: { x: number; y: number; z: number };
+  toleranceRatio?: number;
+}
+
+const EQUIPMENT_SPECS: Record<EquipmentGLBSpec['filename'], EquipmentGLBSpec> = {
+  'ky300.glb': {
+    filename: 'ky300.glb',
+    label: '酷魚 KY-300 外掛過濾器',
+    expectedCm: { x: 8.6, y: 17.5, z: 12.0 },
+    toleranceRatio: 0.25,
+  },
+  'light.glb': {
+    filename: 'light.glb',
+    label: '1.2 尺 LED 跨燈',
+    expectedCm: { x: 40.0, y: 5.9, z: 6.5 },
+    toleranceRatio: 0.2,
+  },
+  'fan.glb': {
+    filename: 'fan.glb',
+    label: 'Up-D337 散熱風扇',
+    expectedCm: { x: 3.2, y: 16.2, z: 8.5 },
+    toleranceRatio: 0.25,
+  },
+};
+
+/**
+ * 載入 Rhino 匯出的設備 GLB（ky300.glb / light.glb / fan.glb）
+ * - 單位換算：1 場景單位 = 10 cm = 100 mm（Rhino 若以公釐匯出乘 0.01；若偵測實際檔案為公尺匯出則以 SI 精確換算乘 10，並印出 console.warn）
+ * - 使用 Box3 檢查尺寸是否符合實物尺寸，不符時僅印出警告，不自行等比縮放猜測
+ * - 依物件／材質名稱套用材質（透明管 MeshPhysicalMaterial + transmission、塑膠外殼 roughness 0.6、燈面 emissive 接 Bloom），保留原色
+ * - 全部網格開啟 castShadow / receiveShadow 與 scene.fog 支援
+ */
+export async function loadEquipmentGLB(
+  filename: EquipmentGLBSpec['filename']
+): Promise<{ group: THREE.Group; status: AssetLoadStatus; filename: string } | null> {
+  const spec = EQUIPMENT_SPECS[filename];
+  const asset = await loadGLBTemplate(filename);
+  if (!asset) {
+    console.warn(`[AquaCare GLB] 無法載入 ${filename}，將退回程式生成模型。`);
+    return null;
+  }
+
+  const root = SkeletonUtils.clone(asset.scene) as THREE.Group;
+
+  // 先量測原始 GLB 單位尺寸
+  root.updateMatrixWorld(true);
+  const rawBox = computeMeshOnlyBounds(root);
+  const rawSize = new THREE.Vector3();
+  rawBox.getSize(rawSize);
+  const rawMax = Math.max(rawSize.x, rawSize.y, rawSize.z);
+
+  // 標準換算係數：場景 1 單位 = 10 cm = 100 mm
+  let unitScale = 0.01; // mm -> scene units
+  if (rawMax > 0 && rawMax < 1.5) {
+    // 檔案本身在 Rhino 匯出時已是公尺（m），依 SI 精確換算：1 m = 10 scene units
+    unitScale = 10;
+    console.warn(
+      `[AquaCare GLB] ${spec.label} (${filename}) 原始邊界盒最大軸為 ${rawMax.toFixed(3)}（符合公尺單位 m），已改用 SI 精確換算 ×10 轉為場景單位（若原預期為公釐 mm 請於 Rhino 檢查匯出單位）。`
+    );
+  }
+  root.scale.setScalar(unitScale);
+  root.updateMatrixWorld(true);
+
+  // Box3 檢查換算後尺寸（1 scene unit = 10 cm）
+  const checkedBox = computeMeshOnlyBounds(root);
+  const sizeUnits = new THREE.Vector3();
+  checkedBox.getSize(sizeUnits);
+  const sizeCm = sizeUnits.clone().multiplyScalar(10);
+
+  if (spec.expectedCm) {
+    const tol = spec.toleranceRatio ?? 0.25;
+    const dx = Math.abs(sizeCm.x - spec.expectedCm.x) / Math.max(0.1, spec.expectedCm.x);
+    const dy = Math.abs(sizeCm.y - spec.expectedCm.y) / Math.max(0.1, spec.expectedCm.y);
+    const dz = Math.abs(sizeCm.z - spec.expectedCm.z) / Math.max(0.1, spec.expectedCm.z);
+    if (dx > tol || dy > tol || dz > tol) {
+      console.warn(
+        `[AquaCare GLB] ${spec.label} (${filename}) Box3 尺寸與預期不符（未自動縮放）：實際約 ${sizeCm.x.toFixed(1)}×${sizeCm.y.toFixed(1)}×${sizeCm.z.toFixed(1)} cm，預期約 ${spec.expectedCm.x}×${spec.expectedCm.y}×${spec.expectedCm.z} cm（註：若包含管件／支架總包圍盒會較本體略大）。`
+      );
+    }
+  }
+
+  // 依物件名稱或原始材質特徵套用材質（保留原本顏色為基底，開啟霧氣與陰影）
+  root.traverse((obj) => {
+    if (!(obj as THREE.Mesh).isMesh) return;
+    const mesh = obj as THREE.Mesh;
+    const nameLower = `${mesh.name || ''} ${mesh.parent?.name || ''}`.toLowerCase();
+
+    const applyToMat = (origMat: THREE.Material): THREE.Material => {
+      const matNameLower = (origMat.name || '').toLowerCase();
+      const combined = `${nameLower} ${matNameLower}`;
+      const baseColor =
+        origMat instanceof THREE.MeshStandardMaterial || origMat instanceof THREE.MeshPhysicalMaterial
+          ? origMat.color.clone()
+          : new THREE.Color('#3a3e44');
+
+      // 1) 燈面：加上 emissive 並接到 Bloom
+      if (
+        combined.includes('led') ||
+        combined.includes('lamp') ||
+        combined.includes('emitter') ||
+        combined.includes('emissive') ||
+        combined.includes('燈面')
+      ) {
+        return new THREE.MeshStandardMaterial({
+          color: baseColor,
+          emissive: new THREE.Color('#e8f8ff'),
+          emissiveIntensity: 1.85,
+          roughness: 0.22,
+          metalness: 0.0,
+          toneMapped: false,
+          fog: true,
+        });
+      }
+
+      // 2) 透明管件（名稱匹配，或 ky300.glb 中極深色管件材質）
+      const isDarkPipeFallback =
+        filename === 'ky300.glb' &&
+        baseColor.r < 0.12 &&
+        baseColor.g < 0.12 &&
+        baseColor.b < 0.12;
+      if (
+        combined.includes('tube') ||
+        combined.includes('pipe') ||
+        combined.includes('glass') ||
+        combined.includes('clear') ||
+        combined.includes('transparent') ||
+        combined.includes('透明') ||
+        combined.includes('管') ||
+        isDarkPipeFallback
+      ) {
+        return new THREE.MeshPhysicalMaterial({
+          color: isDarkPipeFallback ? baseColor.clone().lerp(new THREE.Color('#27404f'), 0.45) : baseColor,
+          transmission: isDarkPipeFallback ? 0.48 : 0.78,
+          transparent: true,
+          opacity: isDarkPipeFallback ? 0.78 : 0.65,
+          ior: 1.49,
+          thickness: 0.04,
+          roughness: 0.18,
+          metalness: 0.0,
+          fog: true,
+          side: THREE.DoubleSide,
+        });
+      }
+
+      // 3) 塑膠外殼／支架：roughness 0.6，保留原本顏色
+      return new THREE.MeshStandardMaterial({
+        color: baseColor,
+        roughness: 0.6,
+        metalness: 0.06,
+        fog: true,
+        envMapIntensity: 0.55,
+      });
+    };
+
+    if (Array.isArray(mesh.material)) {
+      mesh.material = mesh.material.map(applyToMat);
+    } else if (mesh.material) {
+      mesh.material = applyToMat(mesh.material);
+    }
+
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+  });
+
+  // 針對無命名燈面的 light.glb，於燈條底面補上發光面以觸發 Bloom 柔和光暈
+  if (filename === 'light.glb') {
+    const stripGeo = new THREE.PlaneGeometry(3.08, 0.52);
+    const stripMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      emissive: new THREE.Color('#dff6ff'),
+      emissiveIntensity: 1.65,
+      roughness: 0.25,
+      metalness: 0.0,
+      toneMapped: false,
+      side: THREE.DoubleSide,
+      fog: true,
+    });
+    const strip = new THREE.Mesh(stripGeo, stripMat);
+    strip.rotation.x = Math.PI / 2;
+    // Rhino 座標燈條底面：X = 4..36 cm (中心 2.0), Y = 3.0 cm (0.295), Z = -13.2..-6.7 cm (中心 -0.995)
+    strip.position.set(2.0, 0.294, -0.995);
+    root.add(strip);
+  }
+
+  return { group: root, status: 'loaded', filename };
 }

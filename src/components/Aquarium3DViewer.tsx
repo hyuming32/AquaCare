@@ -52,6 +52,7 @@ import { createGodRayShaderMaterial } from '../three/aquaticShaders';
 import {
   instantiateLivestockAsset,
   instantiatePlantAsset,
+  loadEquipmentGLB,
   REQUIRED_MODEL_MANIFEST,
   type AssetLoadStatus,
 } from '../three/gltfAssetManager';
@@ -517,19 +518,20 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     backCard.position.set(0, H / 2, -W / 2 - 0.006);
     mainRoot.add(backCard);
 
-    // 頂部 LED 跨燈（發光燈條觸發 Bloom 柔和光暈）
+    // 頂部 LED 跨燈（預設保留程式生成版本作 fallback；擬真觀賞優先載入 Rhino 匯出的 light.glb）
+    const fallbackLightGroup = new THREE.Group();
     const lampBar = new THREE.Mesh(
       new THREE.BoxGeometry(L * 0.98, 0.08, 0.36),
       new THREE.MeshPhysicalMaterial({ color: '#10141c', roughness: 0.35, metalness: 0.6 })
     );
     lampBar.position.set(0, H + 0.14, 0);
-    mainRoot.add(lampBar);
+    fallbackLightGroup.add(lampBar);
 
     const legMat = new THREE.MeshPhysicalMaterial({ color: '#1e293b', roughness: 0.35, metalness: 0.65 });
     for (const side of [-1, 1]) {
       const leg = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.16, 0.24), legMat);
       leg.position.set(side * (L * 0.48), H + 0.06, 0);
-      mainRoot.add(leg);
+      fallbackLightGroup.add(leg);
     }
 
     const lampGlow = new THREE.Mesh(
@@ -538,7 +540,42 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
     );
     lampGlow.rotation.x = Math.PI / 2;
     lampGlow.position.set(0, H + 0.098, 0);
-    mainRoot.add(lampGlow);
+    fallbackLightGroup.add(lampGlow);
+    mainRoot.add(fallbackLightGroup);
+
+    if (isRealisticMode) {
+      // 以缸壁頂緣 (y = H) 與前左角 (-L/2, H, +W/2) 為基準對齊 Rhino 模型原點
+      loadEquipmentGLB('light.glb').then((res) => {
+        if (disposed) return;
+        if (!res) {
+          setAssetStatuses((prev) =>
+            prev['light.glb'] === 'placeholder' ? prev : { ...prev, 'light.glb': 'placeholder' }
+          );
+          return;
+        }
+        res.group.position.set(-L / 2, H, W / 2);
+        mainRoot.add(res.group);
+        fallbackLightGroup.visible = false;
+        setAssetStatuses((prev) =>
+          prev['light.glb'] === 'loaded' ? prev : { ...prev, 'light.glb': 'loaded' }
+        );
+      });
+
+      loadEquipmentGLB('fan.glb').then((res) => {
+        if (disposed) return;
+        if (!res) {
+          setAssetStatuses((prev) =>
+            prev['fan.glb'] === 'placeholder' ? prev : { ...prev, 'fan.glb': 'placeholder' }
+          );
+          return;
+        }
+        res.group.position.set(-L / 2, H, W / 2);
+        mainRoot.add(res.group);
+        setAssetStatuses((prev) =>
+          prev['fan.glb'] === 'loaded' ? prev : { ...prev, 'fan.glb': 'loaded' }
+        );
+      });
+    }
 
     // 玻璃缸體
     const tankGeo =
@@ -941,6 +978,33 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
           sideHint === 'right' ? innerL / 2 - 0.18 : sideHint === 'left' ? -innerL / 2 + 0.18 : px;
         const clampedZ = sideHint === 'back' ? -innerW / 2 + 0.18 : pz;
         eqMesh.position.set(clampedX, 0, clampedZ);
+
+        // 擬真觀賞模式：優先以 Rhino 匯出的 ky300.glb 取代程式生成外掛（失敗時保留 fallback）
+        if (
+          isRealisticMode &&
+          (eq.brandModel.toUpperCase().includes('KY-300') || eq.name.includes('外掛'))
+        ) {
+          const fallbackHob = eqMesh;
+          loadEquipmentGLB('ky300.glb').then((res) => {
+            if (disposed) return;
+            if (!res) {
+              setAssetStatuses((prev) =>
+                prev['ky300.glb'] === 'placeholder'
+                  ? prev
+                  : { ...prev, 'ky300.glb': 'placeholder' }
+              );
+              return;
+            }
+            // 以缸體頂緣 (-L/2, H, +W/2) 為基準精準掛在右側後方玻璃上
+            res.group.position.set(-L / 2, H, W / 2);
+            mainRoot.add(res.group);
+            fallbackHob.visible = false;
+            registerObstacleFromObject(res.group);
+            setAssetStatuses((prev) =>
+              prev['ky300.glb'] === 'loaded' ? prev : { ...prev, 'ky300.glb': 'loaded' }
+            );
+          });
+        }
       }
 
       eqMesh.userData.interactiveId = eq.id;
