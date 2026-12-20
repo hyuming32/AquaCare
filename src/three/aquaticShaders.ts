@@ -65,24 +65,39 @@ export interface PlantSwayUniforms {
   uTime: { value: number };
   uSwayStrength: { value: number };
   uMaxHeight: { value: number };
+  uFlowDir?: { value: THREE.Vector2 }; // 過濾器水流方向（預設由右往左前慢流）
+  uEnableAO?: { value: number }; // 1 = 開啟底部 AO 壓暗
+  uBacklightStrength?: { value: number }; // 上方 LED 穿透薄葉片的黃綠背光透射強度
 }
 
 /**
- * 水草隨水流搖曳 Vertex Shader（支援一般 Mesh 與 InstancedMesh，底部固定、越靠近葉梢擺幅越大）
+ * 照片級水下水草 Shader：
+ * - Vertex：模擬過濾器水流方向緩慢擺動，越靠近葉尖與植株頂部擺幅越大，相位依實例位置隨機錯開
+ * - Fragment：底部 AO 自然變暗 ＋ 上方 LED 背光透射（葉緣與薄葉處泛黃綠透光）
  */
 export function applyPlantSwayShader(
   material: THREE.MeshPhysicalMaterial,
   uniforms: PlantSwayUniforms,
   isHanging = false
 ) {
+  const flowDirUniform = uniforms.uFlowDir ?? { value: new THREE.Vector2(-0.88, 0.32) };
+  const aoUniform = uniforms.uEnableAO ?? { value: isHanging ? 0.2 : 1.0 };
+  const backlightUniform = uniforms.uBacklightStrength ?? { value: 0.34 };
+
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uSwayStrength = uniforms.uSwayStrength;
     shader.uniforms.uMaxHeight = uniforms.uMaxHeight;
+    shader.uniforms.uFlowDir = flowDirUniform;
+    shader.uniforms.uEnableAO = aoUniform;
+    shader.uniforms.uBacklightStrength = backlightUniform;
 
-    const factorExpr = isHanging
-      ? 'clamp(abs(transformed.y) / max(0.05, uMaxHeight), 0.0, 1.0)'
-      : 'clamp(transformed.y / max(0.05, uMaxHeight), 0.0, 1.0)';
+    const heightNormExpr = isHanging
+      ? 'clamp(1.0 - abs(refPos.y) / max(0.08, uMaxHeight), 0.0, 1.0)'
+      : 'clamp(refPos.y / max(0.08, uMaxHeight), 0.0, 1.0)';
+    const swayFlexExpr = isHanging
+      ? 'clamp(abs(refPos.y) / max(0.08, uMaxHeight), 0.0, 1.0)'
+      : 'clamp(refPos.y / max(0.08, uMaxHeight), 0.0, 1.0)';
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -90,24 +105,74 @@ export function applyPlantSwayShader(
         `#include <common>
         uniform float uTime;
         uniform float uSwayStrength;
-        uniform float uMaxHeight;`
+        uniform float uMaxHeight;
+        uniform vec2 uFlowDir;
+        varying float vPlantHeightNorm;
+        varying float vLeafTip;
+        varying float vLeafEdge;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vec3 refPos = transformed;
+        float instSeed = 0.0;
         #ifdef USE_INSTANCING
+          vec3 instOrigin = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
           refPos = (instanceMatrix * vec4(transformed, 1.0)).xyz;
+          instSeed = fract(sin(dot(instOrigin.xz * 17.3 + instOrigin.y * 9.1, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
+        #else
+          instSeed = fract(sin(dot(transformed.xz * 7.1, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831;
         #endif
-        float flex = pow(${factorExpr}, 1.45);
-        float flow1 = sin(uTime * 1.45 + refPos.x * 3.1 + refPos.z * 2.3);
-        float flow2 = cos(uTime * 2.15 + refPos.x * 5.2 - refPos.z * 3.7) * 0.4;
-        float sway = (flow1 + flow2) * uSwayStrength * flex;
-        transformed.x += sway;
-        transformed.z += sway * 0.55;`
+
+        float hNorm = ${heightNormExpr};
+        float flexHeight = pow(${swayFlexExpr}, 1.35);
+        #ifdef USE_UV
+          float tipFactor = clamp(uv.x, 0.0, 1.0);
+          float edgeFactor = abs(uv.y - 0.5) * 2.0;
+        #else
+          float tipFactor = flexHeight;
+          float edgeFactor = 0.35;
+        #endif
+
+        vPlantHeightNorm = hNorm;
+        vLeafTip = tipFactor;
+        vLeafEdge = edgeFactor;
+
+        // 越靠近葉尖與高處幅度越大，緩慢水流方向偏擺＋柔順微顫
+        float tipWeight = pow(tipFactor, 1.5) * 0.65 + flexHeight * 0.55;
+        float slowCurrent = sin(uTime * 1.05 + refPos.x * 2.4 + refPos.z * 1.9 + instSeed);
+        float microFlutter = sin(uTime * 2.35 - refPos.x * 4.1 + refPos.y * 3.5 + instSeed * 1.7) * 0.28;
+        float drift = (0.35 + slowCurrent * 0.65 + microFlutter) * uSwayStrength * tipWeight;
+
+        transformed.x += uFlowDir.x * drift;
+        transformed.z += uFlowDir.y * drift + microFlutter * uSwayStrength * tipWeight * 0.45;
+        transformed.y -= abs(drift) * 0.14;`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uEnableAO;
+        uniform float uBacklightStrength;
+        varying float vPlantHeightNorm;
+        varying float vLeafTip;
+        varying float vLeafEdge;`
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `// 1) 底部環境遮蔽（AO）：靠近底砂根部自然壓暗
+        float bottomAO = mix(1.0, mix(0.54, 1.0, smoothstep(0.0, 0.48, vPlantHeightNorm)), uEnableAO);
+        gl_FragColor.rgb *= bottomAO;
+
+        // 2) 上方 LED 背光透射：薄葉邊緣與新葉尖端透出柔和黃綠光感
+        float translucentMask = smoothstep(0.2, 0.95, vLeafTip * 0.6 + vLeafEdge * 0.55) * (0.45 + 0.55 * vPlantHeightNorm);
+        vec3 warmLeafGlow = vec3(0.42, 0.62, 0.12) * translucentMask * uBacklightStrength;
+        gl_FragColor.rgb += warmLeafGlow * 0.48;
+        #include <dithering_fragment>`
       );
   };
-  material.customProgramCacheKey = () => `plant-sway-${isHanging ? 'hang' : 'grow'}`;
+  material.customProgramCacheKey = () => `plant-photoreal-sway-${isHanging ? 'hang' : 'grow'}`;
   material.needsUpdate = true;
 }
 

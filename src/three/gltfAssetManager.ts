@@ -12,6 +12,10 @@ import {
   buildRealisticLivestockMesh,
   type RealisticAssetContext,
 } from './realisticModels';
+import {
+  getRibbonPlantTextureSet,
+  getStemLeafTextureSet,
+} from './botanicalTextures';
 
 export interface RequiredModelEntry {
   key: string;
@@ -497,21 +501,122 @@ export async function instantiateLivestockAsset(
 }
 
 /**
- * 建立細緻葉片幾何體供 InstancedMesh 使用
+ * 帶厚度、沿葉脈自然彎曲且微扭轉的 3D 葉片幾何體（告別平面十字片，極輕量 ~32 triangles/片）
+ * UV.x: 0（葉柄）→ 1（葉尖），UV.y: 0 → 1（葉寬），精準對應 botanicalTextures
  */
-function createInstancedLeafGeometry(length: number, width: number): THREE.BufferGeometry {
-  const shape = new THREE.Shape();
-  shape.moveTo(0, 0);
-  shape.quadraticCurveTo(length * 0.35, width, length, 0);
-  shape.quadraticCurveTo(length * 0.35, -width, 0, 0);
-  const geo = new THREE.ShapeGeometry(shape, 4);
-  geo.rotateX(-Math.PI / 2);
+function createCurvedThickLeafGeometry(
+  length: number,
+  width: number,
+  thickness = 0.0045,
+  arch = 0.036,
+  droop = 0.028,
+  twist = 0.22
+): THREE.BufferGeometry {
+  const segsX = 6;
+  const segsZ = 2; // 左緣 / 中脈 / 右緣
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  // 上表面（layer=0）與下表面（layer=1）營造真實薄厚度
+  for (let layer = 0; layer < 2; layer++) {
+    const yThickness = layer === 0 ? thickness * 0.5 : -thickness * 0.5;
+    for (let ix = 0; ix <= segsX; ix++) {
+      const t = ix / segsX;
+      const x = t * length;
+      const centerY = Math.sin(t * Math.PI) * arch - t * t * droop;
+      const twistAngle = twist * t;
+      const cosT = Math.cos(twistAngle);
+      const sinT = Math.sin(twistAngle);
+
+      for (let iz = 0; iz <= segsZ; iz++) {
+        const s = (iz / segsZ) * 2 - 1; // -1, 0, +1
+        const localZ = s * width * 0.5;
+        // 中央葉脈略凹、兩側葉翼略揚的自然 V 形弧度
+        const vCup = Math.abs(s) * width * 0.09;
+        // 邊緣收薄，中央略厚
+        const edgeThin = 1.0 - Math.abs(s) * 0.65;
+        const localY = vCup + yThickness * edgeThin;
+
+        const rotY = localY * cosT - localZ * sinT;
+        const rotZ = localY * sinT + localZ * cosT;
+
+        positions.push(x, centerY + rotY, rotZ);
+        uvs.push(t, iz / segsZ);
+      }
+    }
+  }
+
+  const vertsPerLayer = (segsX + 1) * (segsZ + 1);
+  const stride = segsZ + 1;
+
+  // 上表面三角形
+  for (let ix = 0; ix < segsX; ix++) {
+    for (let iz = 0; iz < segsZ; iz++) {
+      const a = ix * stride + iz;
+      const b = (ix + 1) * stride + iz;
+      const c = (ix + 1) * stride + (iz + 1);
+      const d = ix * stride + (iz + 1);
+      indices.push(a, d, b, b, d, c);
+    }
+  }
+  // 下表面三角形（反向繞序）
+  for (let ix = 0; ix < segsX; ix++) {
+    for (let iz = 0; iz < segsZ; iz++) {
+      const a = vertsPerLayer + ix * stride + iz;
+      const b = vertsPerLayer + (ix + 1) * stride + iz;
+      const c = vertsPerLayer + (ix + 1) * stride + (iz + 1);
+      const d = vertsPerLayer + ix * stride + (iz + 1);
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
   return geo;
 }
 
 /**
- * InstancedMesh 高密度水草葉片系統（金魚藻、莫絲球、羽毛草）＋水流搖曳 Shader
- * 同時優先嘗試透過 GLTFLoader 載入對應 .glb
+ * 柔軟彎曲的苔球短細絲幾何體（3 段彎曲纖細絨絲，柔軟蓬鬆，非剛硬尖刺，僅 6 triangles/束）
+ */
+function createSoftMossStrandGeometry(length = 0.062, baseWidth = 0.0065): THREE.BufferGeometry {
+  const segs = 3;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const x = t * length;
+    // 柔和外弧與微下垂，呈現毛絨捲曲感
+    const y = Math.sin(t * Math.PI * 0.85) * length * 0.24 - t * t * length * 0.16;
+    const w = baseWidth * (1.0 - t * 0.72);
+    positions.push(x, y, -w * 0.5);
+    uvs.push(t, 0);
+    positions.push(x, y, w * 0.5);
+    uvs.push(t, 1);
+  }
+  for (let i = 0; i < segs; i++) {
+    const a = i * 2;
+    const b = i * 2 + 1;
+    const c = (i + 1) * 2;
+    const d = (i + 1) * 2 + 1;
+    indices.push(a, b, c, b, d, c);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * 照片級水下水草建構器（InstancedMesh + PBR 葉脈貼圖 + 透光 + 水流搖曳 + 底部 AO）
+ * 優先嘗試透過 GLTFLoader 載入 .glb；缺檔時以高擬真程式植物學 InstancedMesh 呈現
  */
 export async function instantiatePlantAsset(
   plant: PlantItem,
@@ -525,10 +630,14 @@ export async function instantiatePlantAsset(
   const key = getPlantModelKey(plant);
   const manifest = key ? REQUIRED_MODEL_MANIFEST.find((m) => m.key === key) : null;
   const isHanging = plant.style === 'floating';
+  const flowDir = { value: new THREE.Vector2(-0.88, 0.3) };
   const swayUniforms: PlantSwayUniforms = {
     uTime: sharedTimeUniform,
-    uSwayStrength: { value: plant.style === 'moss' ? 0.015 : 0.075 },
-    uMaxHeight: { value: Math.max(0.35, innerH * 0.45) },
+    uSwayStrength: { value: plant.style === 'moss' ? 0.014 : isHanging ? 0.095 : 0.068 },
+    uMaxHeight: { value: Math.max(0.35, innerH * 0.48) },
+    uFlowDir: flowDir,
+    uEnableAO: { value: isHanging ? 0.15 : 1.0 },
+    uBacklightStrength: { value: plant.style === 'moss' ? 0.18 : 0.36 },
   };
 
   if (manifest) {
@@ -550,186 +659,359 @@ export async function instantiatePlantAsset(
     }
   }
 
-  // GLB 尚未放入時，以 GPU InstancedMesh 葉片＋隨水流搖曳 Shader 呈現（符合規格且 60fps）
+  // 確定性亂數（依 plant.id 播種，每次重整植株姿態自然穩定不亂跳）
+  let seed = 0;
+  for (let i = 0; i < plant.id.length; i++) seed = (seed * 31 + plant.id.charCodeAt(i)) % 2147483647;
+  if (seed <= 0) seed = 7919;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  const randRange = (min: number, max: number) => min + rand() * (max - min);
+
   const g = new THREE.Group();
   const dummy = new THREE.Object3D();
+  const tmpColor = new THREE.Color();
 
+  // =========================================================
+  // 1. 垂掛水草（鹿角苔／鐵皇冠風格寬帶狀葉片，徹底告別細線）
+  // =========================================================
   if (plant.style === 'floating') {
-    // 金魚藻：6 條懸垂弧形莖幹 ＋ InstancedMesh 480 片細尖輪生針葉
-    const stemMat = new THREE.MeshPhysicalMaterial({ color: '#3f8a2c', roughness: 0.55 });
+    const ribbonTex = getRibbonPlantTextureSet();
+    const stemMat = new THREE.MeshPhysicalMaterial({
+      color: '#345720',
+      roughness: 0.65,
+      metalness: 0.0,
+      transmission: 0.12,
+      thickness: 0.015,
+    });
     applyPlantSwayShader(stemMat, swayUniforms, true);
 
-    const needleMat = new THREE.MeshPhysicalMaterial({
-      color: '#76d44c',
-      roughness: 0.42,
-      transmission: 0.15,
+    const ribbonMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      map: ribbonTex.map,
+      alphaMap: ribbonTex.alphaMap,
+      normalMap: ribbonTex.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: ribbonTex.roughnessMap,
+      roughness: 0.58,
+      metalness: 0.0,
+      transmission: 0.32,
+      thickness: 0.018,
+      sheen: 0.45,
+      sheenRoughness: 0.65,
+      sheenColor: new THREE.Color('#b8e665'),
+      alphaTest: 0.42,
       side: THREE.DoubleSide,
     });
-    applyPlantSwayShader(needleMat, swayUniforms, true);
+    applyPlantSwayShader(ribbonMat, swayUniforms, true);
 
-    const curves: THREE.CatmullRomCurve3[] = [];
-    for (let b = 0; b < 6; b++) {
-      const zOff = (b - 2.5) * 0.12;
-      const xOff = (b - 2.5) * 0.11;
-      const droop = innerH * (0.28 + (b % 3) * 0.08);
+    const runners: THREE.CatmullRomCurve3[] = [];
+    const runnerCount = 6;
+    for (let b = 0; b < runnerCount; b++) {
+      const zOff = (b - 2.5) * 0.13 + randRange(-0.04, 0.04);
+      const xStart = randRange(-0.42, -0.18);
+      const droop = innerH * randRange(0.24, 0.42);
       const curve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(-0.36 + xOff * 0.35, 0, zOff),
-        new THREE.Vector3(-0.06 + xOff * 0.5, -droop * 0.65, zOff * 1.05),
-        new THREE.Vector3(0.3 + xOff * 0.45, -droop, zOff * 0.7),
-        new THREE.Vector3(0.64 + xOff * 0.25, -droop * 0.35, zOff * 0.5),
+        new THREE.Vector3(xStart, 0, zOff),
+        new THREE.Vector3(xStart + randRange(0.24, 0.36), -droop * 0.55, zOff + randRange(-0.06, 0.06)),
+        new THREE.Vector3(xStart + randRange(0.55, 0.72), -droop, zOff + randRange(-0.08, 0.08)),
+        new THREE.Vector3(xStart + randRange(0.86, 1.05), -droop * 0.52, zOff + randRange(-0.06, 0.06)),
       ]);
-      curves.push(curve);
-      const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 16, 0.011, 5, false), stemMat);
+      runners.push(curve);
+      const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 14, 0.009, 5, false), stemMat);
       stem.castShadow = true;
+      stem.receiveShadow = true;
       g.add(stem);
     }
 
-    const perCurveNodes = 16;
-    const perNodeNeedles = 6;
-    const totalCount = curves.length * perCurveNodes * perNodeNeedles;
-    const needleGeo = createInstancedLeafGeometry(0.135, 0.014);
-    const instanced = new THREE.InstancedMesh(needleGeo, needleMat, totalCount);
-    const tipColor = new THREE.Color('#a3e65c');
-    const baseColor = new THREE.Color('#4aa832');
-    const tmpColor = new THREE.Color();
+    // 寬帶狀彎曲葉片 InstancedMesh
+    const leafGeo = createCurvedThickLeafGeometry(0.32, 0.088, 0.004, 0.032, 0.045, 0.34);
+    const placements: Array<{ pos: THREE.Vector3; rot: THREE.Euler; scale: THREE.Vector3; col: THREE.Color }> = [];
 
-    let idx = 0;
-    for (const curve of curves) {
-      const pts = curve.getPoints(perCurveNodes);
-      for (let i = 1; i <= perCurveNodes; i++) {
-        const t = i / perCurveNodes;
-        tmpColor.lerpColors(baseColor, tipColor, t);
-        for (let k = 0; k < perNodeNeedles; k++) {
-          dummy.position.copy(pts[i]);
-          dummy.rotation.set(0.15, (k / perNodeNeedles) * Math.PI * 2 + i * 0.4, 0.38);
-          dummy.scale.setScalar(0.85 + t * 0.3);
-          dummy.updateMatrix();
-          instanced.setMatrixAt(idx, dummy.matrix);
-          instanced.setColorAt(idx, tmpColor);
-          idx++;
+    for (const curve of runners) {
+      const nodeCount = 7 + Math.floor(rand() * 4); // 每條莖葉數不規則
+      const pts = curve.getPoints(nodeCount);
+      for (let i = 1; i <= nodeCount; i++) {
+        const t = i / nodeCount;
+        const bladesHere = 2 + Math.floor(rand() * 3);
+        for (let k = 0; k < bladesHere; k++) {
+          const yaw = (k / bladesHere) * Math.PI * 2 + randRange(-0.55, 0.55) + i * 0.7;
+          // 隨水流微微向左下方垂掛展開
+          const pitch = randRange(-0.58, -0.12);
+          const roll = randRange(-0.45, 0.45);
+          const lenScale = randRange(0.74, 1.28) * (0.78 + t * 0.32);
+          const widScale = randRange(0.76, 1.26);
+
+          // 基部深橄欖綠 → 新葉嫩黃綠，每片 HSL 隨機微調
+          const h = THREE.MathUtils.lerp(0.25, 0.215, t) + randRange(-0.022, 0.022);
+          const s = THREE.MathUtils.lerp(0.46, 0.62, t) + randRange(-0.08, 0.08);
+          const l = THREE.MathUtils.lerp(0.56, 0.88, t) + randRange(-0.07, 0.07);
+          const col = new THREE.Color().setHSL(h, THREE.MathUtils.clamp(s, 0.25, 0.8), THREE.MathUtils.clamp(l, 0.38, 0.96));
+
+          placements.push({
+            pos: pts[i].clone().add(new THREE.Vector3(randRange(-0.02, 0.02), randRange(-0.02, 0.01), randRange(-0.02, 0.02))),
+            rot: new THREE.Euler(roll, yaw, pitch),
+            scale: new THREE.Vector3(lenScale, 1.0, widScale),
+            col,
+          });
         }
       }
+    }
+
+    const instanced = new THREE.InstancedMesh(leafGeo, ribbonMat, placements.length);
+    for (let i = 0; i < placements.length; i++) {
+      const p = placements[i];
+      dummy.position.copy(p.pos);
+      dummy.rotation.copy(p.rot);
+      dummy.scale.copy(p.scale);
+      dummy.updateMatrix();
+      instanced.setMatrixAt(i, dummy.matrix);
+      instanced.setColorAt(i, p.col);
     }
     instanced.instanceMatrix.needsUpdate = true;
     if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
     instanced.castShadow = true;
+    instanced.receiveShadow = true;
     g.add(instanced);
+
     return { group: g, status: 'placeholder', filename: manifest?.filename ?? null };
   }
 
+  // =========================================================
+  // 2. 苔球／莫絲球（柔軟蓬鬆短細絲，徹底告別刺球）
+  // =========================================================
   if (plant.style === 'moss') {
-    // 莫絲球：深綠核心＋InstancedMesh 320 束細小羽狀莫絲葉片
-    const core = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.19, 2),
-      new THREE.MeshPhysicalMaterial({ color: '#1b4a18', roughness: 0.92 })
-    );
-    core.scale.set(1.25, 0.82, 1.15);
-    core.position.y = 0.14;
+    // 不規則柔和深橄欖絨核心（略壓扁貼底砂）
+    const coreGeo = new THREE.IcosahedronGeometry(0.185, 2);
+    const cPos = coreGeo.attributes.position;
+    for (let i = 0; i < cPos.count; i++) {
+      const vx = cPos.getX(i);
+      const vy = cPos.getY(i);
+      const vz = cPos.getZ(i);
+      const n = 1.0 + 0.09 * Math.sin(vx * 14 + vz * 11) + 0.06 * Math.cos(vy * 16 - vx * 9);
+      cPos.setXYZ(i, vx * n * 1.18, vy * n * 0.78, vz * n * 1.12);
+    }
+    coreGeo.computeVertexNormals();
+    const coreMat = new THREE.MeshPhysicalMaterial({
+      color: '#214017',
+      roughness: 0.92,
+      metalness: 0.0,
+      sheen: 0.55,
+      sheenRoughness: 0.85,
+      sheenColor: new THREE.Color('#5f8a36'),
+    });
+    const core = new THREE.Mesh(coreGeo, coreMat);
+    core.position.y = 0.135;
     core.castShadow = true;
     core.receiveShadow = true;
     g.add(core);
 
-    const frondMat = new THREE.MeshPhysicalMaterial({
-      color: '#428f34',
-      roughness: 0.78,
+    // 640 束柔軟彎曲短細絲 InstancedMesh
+    const strandMat = new THREE.MeshPhysicalMaterial({
+      color: '#ffffff',
+      roughness: 0.68,
+      metalness: 0.0,
+      transmission: 0.22,
+      thickness: 0.008,
+      sheen: 0.6,
+      sheenRoughness: 0.75,
+      sheenColor: new THREE.Color('#8ec252'),
       side: THREE.DoubleSide,
     });
-    applyPlantSwayShader(frondMat, swayUniforms, false);
+    applyPlantSwayShader(strandMat, swayUniforms, false);
 
-    const count = 260;
-    const frondGeo = createInstancedLeafGeometry(0.085, 0.022);
-    const instanced = new THREE.InstancedMesh(frondGeo, frondMat, count);
-    const c1 = new THREE.Color('#276322');
-    const c2 = new THREE.Color('#5cb044');
-    const tmp = new THREE.Color();
+    const strandCount = 640;
+    const strandGeo = createSoftMossStrandGeometry(0.068, 0.0068);
+    const instanced = new THREE.InstancedMesh(strandGeo, strandMat, strandCount);
 
-    for (let i = 0; i < count; i++) {
-      // 均勻球面分布（Fibonacci sphere）
-      const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
-      const theta = Math.PI * (1 + Math.sqrt(5)) * i;
-      const sx = Math.sin(phi) * Math.cos(theta) * 0.24;
-      const sy = Math.max(0.02, Math.cos(phi) * 0.16 + 0.15);
-      const sz = Math.sin(phi) * Math.sin(theta) * 0.22;
+    for (let i = 0; i < strandCount; i++) {
+      // 均勻球面分佈＋隨機微偏移
+      const phi = Math.acos(1 - (2 * (i + 0.5)) / strandCount);
+      const theta = Math.PI * (1 + Math.sqrt(5)) * i + randRange(-0.2, 0.2);
+      const nx = Math.sin(phi) * Math.cos(theta);
+      const ny = Math.cos(phi);
+      const nz = Math.sin(phi) * Math.sin(theta);
 
-      dummy.position.set(sx, sy, sz);
-      dummy.rotation.set(
-        (Math.random() - 0.5) * 0.8,
-        Math.atan2(sz, sx),
-        0.4 + Math.random() * 0.4
-      );
-      dummy.scale.setScalar(0.7 + Math.random() * 0.65);
+      // 只包覆露出底砂的上半與側面（避免往下穿進缸底）
+      const px = nx * 0.215 * randRange(0.92, 1.06);
+      const py = Math.max(0.015, ny * 0.14 + 0.135 + randRange(-0.012, 0.012));
+      const pz = nz * 0.205 * randRange(0.92, 1.06);
+
+      dummy.position.set(px, py, pz);
+      // 朝向球體切面偏外側柔和散開（非筆直放射刺出！）
+      const outYaw = Math.atan2(-nz, nx) + randRange(-0.85, 0.85);
+      const outPitch = THREE.MathUtils.clamp(ny * 0.45 + randRange(-0.35, 0.35), -0.35, 0.65);
+      dummy.rotation.set(randRange(-0.5, 0.5), outYaw, outPitch);
+      dummy.scale.set(randRange(0.72, 1.32), 1.0, randRange(0.75, 1.25));
       dummy.updateMatrix();
       instanced.setMatrixAt(i, dummy.matrix);
-      tmp.lerpColors(c1, c2, Math.random());
-      instanced.setColorAt(i, tmp);
+
+      // 底部深墨綠 → 頂部受光嫩橄欖綠＋微褐老絲
+      const topNorm = THREE.MathUtils.clamp((py - 0.02) / 0.26, 0, 1);
+      const isOldTip = rand() < 0.09;
+      const h = (isOldTip ? 0.13 : THREE.MathUtils.lerp(0.28, 0.23, topNorm)) + randRange(-0.02, 0.02);
+      const s = (isOldTip ? 0.36 : THREE.MathUtils.lerp(0.42, 0.54, topNorm)) + randRange(-0.07, 0.07);
+      const l = THREE.MathUtils.lerp(0.2, 0.4, topNorm) + randRange(-0.05, 0.05);
+      tmpColor.setHSL(h, s, l);
+      instanced.setColorAt(i, tmpColor);
     }
     instanced.instanceMatrix.needsUpdate = true;
     if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
+    instanced.castShadow = true;
+    instanced.receiveShadow = true;
     g.add(instanced);
+
     return { group: g, status: 'placeholder', filename: manifest?.filename ?? null };
   }
 
-  // 羽毛草／水羅蘭（stem / rosette / carpet）：InstancedMesh 羽狀對生葉片＋隨水流搖曳 Shader
-  const stemMat = new THREE.MeshPhysicalMaterial({ color: '#459632', roughness: 0.55 });
+  // =========================================================
+  // 3. 有莖水草（水羅蘭／羽毛草／小榕）：微彎莖幹＋節點＋帶厚度彎曲 PBR 葉片
+  // =========================================================
+  const leafTex = getStemLeafTextureSet();
+  const stemMat = new THREE.MeshPhysicalMaterial({
+    color: '#3f6324',
+    roughness: 0.64,
+    metalness: 0.0,
+    transmission: 0.14,
+    thickness: 0.018,
+  });
   applyPlantSwayShader(stemMat, swayUniforms, false);
 
   const leafMat = new THREE.MeshPhysicalMaterial({
-    color: '#6dd14b',
-    roughness: 0.36,
-    transmission: 0.18,
+    color: '#ffffff',
+    map: leafTex.map,
+    alphaMap: leafTex.alphaMap,
+    normalMap: leafTex.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: leafTex.roughnessMap,
+    roughness: 0.6,
+    metalness: 0.0,
+    transmission: 0.3,
+    thickness: 0.02,
+    sheen: 0.42,
+    sheenRoughness: 0.68,
+    sheenColor: new THREE.Color('#b6e05e'),
+    alphaTest: 0.42,
     side: THREE.DoubleSide,
   });
   applyPlantSwayShader(leafMat, swayUniforms, false);
 
-  const stems = 7;
-  const curves: THREE.CatmullRomCurve3[] = [];
-  for (let i = 0; i < stems; i++) {
-    const a = (i / stems) * Math.PI * 2;
-    const r = 0.06 + (i % 2) * 0.13;
-    const sx = Math.cos(a) * r;
-    const sz = Math.sin(a) * r;
-    const h = innerH * (0.35 + (i % 3) * 0.1);
+  const stemCount = 6 + Math.floor(rand() * 3); // 6~8 株不規則叢生
+  const nodePositions: THREE.Vector3[] = [];
+  const leafPlacements: Array<{
+    pos: THREE.Vector3;
+    rot: THREE.Euler;
+    scale: THREE.Vector3;
+    col: THREE.Color;
+  }> = [];
+
+  for (let si = 0; si < stemCount; si++) {
+    const baseAngle = (si / stemCount) * Math.PI * 2 + randRange(-0.35, 0.35);
+    const baseR = si === 0 ? randRange(0.01, 0.04) : randRange(0.06, 0.18);
+    const bx = Math.cos(baseAngle) * baseR;
+    const bz = Math.sin(baseAngle) * baseR;
+    const stemH = innerH * randRange(0.28, 0.5);
+
+    // 自然微彎 S 形莖幹（絕不垂直筆直）
+    const leanX = Math.cos(baseAngle) * randRange(0.05, 0.14) - 0.05; // 略順水流偏左
+    const leanZ = Math.sin(baseAngle) * randRange(0.05, 0.12);
+    const midBendX = leanX * 0.45 + randRange(-0.04, 0.04);
+    const midBendZ = leanZ * 0.45 + randRange(-0.04, 0.04);
+
     const curve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(sx, 0, sz),
-      new THREE.Vector3(sx * 1.2, h * 0.52, sz * 1.2),
-      new THREE.Vector3(sx * 1.45, h, sz * 1.45),
+      new THREE.Vector3(bx, 0, bz),
+      new THREE.Vector3(bx + midBendX, stemH * 0.36, bz + midBendZ),
+      new THREE.Vector3(bx + leanX * 0.85, stemH * 0.72, bz + leanZ * 0.85),
+      new THREE.Vector3(bx + leanX * 1.15, stemH, bz + leanZ * 1.15),
     ]);
-    curves.push(curve);
-    const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 10, 0.012, 5, false), stemMat);
-    stem.castShadow = true;
-    g.add(stem);
-  }
 
-  const levels = 9;
-  const leavesPerLevel = 4;
-  const totalLeaves = curves.length * levels * leavesPerLevel;
-  const leafGeo = createInstancedLeafGeometry(0.22, 0.052);
-  const instanced = new THREE.InstancedMesh(leafGeo, leafMat, totalLeaves);
-  const lowC = new THREE.Color('#3c8c2c');
-  const highC = new THREE.Color('#92e354');
-  const tmpC = new THREE.Color();
+    const stemRadius = randRange(0.0085, 0.0125);
+    const stemMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, stemRadius, 6, false), stemMat);
+    stemMesh.castShadow = true;
+    stemMesh.receiveShadow = true;
+    g.add(stemMesh);
 
-  let idx = 0;
-  for (let ci = 0; ci < curves.length; ci++) {
-    const pts = curves[ci].getPoints(levels);
-    for (let lv = 1; lv <= levels; lv++) {
-      const t = lv / levels;
-      tmpC.lerpColors(lowC, highC, t);
-      for (let k = 0; k < leavesPerLevel; k++) {
-        dummy.position.copy(pts[lv]);
-        dummy.rotation.set(0.12, (k / leavesPerLevel) * Math.PI * 2 + lv * 0.8 + ci, -0.22 - t * 0.25);
-        dummy.scale.setScalar(0.62 + t * 0.5);
-        dummy.updateMatrix();
-        instanced.setMatrixAt(idx, dummy.matrix);
-        instanced.setColorAt(idx, tmpC);
-        idx++;
+    // 每株 5~8 個不規則節點（由下到上逐漸加密）
+    const numNodes = 5 + Math.floor(rand() * 4);
+    for (let n = 1; n <= numNodes; n++) {
+      // 節點位置加入微隨機抖動
+      const t = THREE.MathUtils.clamp((n / (numNodes + 0.3)) + randRange(-0.03, 0.03), 0.14, 0.99);
+      const pt = curve.getPoint(t);
+      nodePositions.push(pt);
+
+      // 每節葉數不規則（2~4 片，頂芽較密較小）
+      const leavesAtNode = n === numNodes ? 3 + Math.floor(rand() * 2) : 2 + Math.floor(rand() * 2);
+      const twistBase = n * 1.35 + si * 0.9 + randRange(-0.3, 0.3);
+
+      for (let k = 0; k < leavesAtNode; k++) {
+        const yaw = twistBase + (k / leavesAtNode) * Math.PI * 2 + randRange(-0.42, 0.42);
+        // 下層老葉平展微垂、上層新葉略往上挺（角度隨機 ±25%）
+        const basePitch = THREE.MathUtils.lerp(-0.18, 0.42, t);
+        const pitch = basePitch + randRange(-0.26, 0.26);
+        const roll = randRange(-0.32, 0.32);
+
+        // 長度、寬度各隨機 ±25–30%
+        const sizeCurve = 0.65 + Math.sin(t * Math.PI * 0.85) * 0.55;
+        const lenScale = sizeCurve * randRange(0.74, 1.28);
+        const widScale = sizeCurve * randRange(0.75, 1.26);
+
+        // 顏色基部深橄欖綠 → 新葉嫩黃綠；老葉偶帶微褐調，每片 HSL 隨機微調
+        const isAgedLeaf = t < 0.38 && rand() < 0.22;
+        const h = (isAgedLeaf ? 0.15 : THREE.MathUtils.lerp(0.265, 0.215, t)) + randRange(-0.025, 0.025);
+        const s = (isAgedLeaf ? 0.38 : THREE.MathUtils.lerp(0.44, 0.64, t)) + randRange(-0.08, 0.08);
+        const l = THREE.MathUtils.lerp(0.54, 0.92, t) + randRange(-0.07, 0.07);
+        const col = new THREE.Color().setHSL(
+          h,
+          THREE.MathUtils.clamp(s, 0.25, 0.8),
+          THREE.MathUtils.clamp(l, 0.38, 0.98)
+        );
+
+        leafPlacements.push({
+          pos: pt,
+          rot: new THREE.Euler(roll, yaw, pitch),
+          scale: new THREE.Vector3(lenScale, 1.0, widScale),
+          col,
+        });
       }
     }
   }
-  instanced.instanceMatrix.needsUpdate = true;
-  if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
-  instanced.castShadow = true;
-  g.add(instanced);
+
+  // 膨大莖節點 InstancedMesh（1 個 Draw Call）
+  if (nodePositions.length > 0) {
+    const nodeGeo = new THREE.SphereGeometry(0.0155, 6, 5);
+    nodeGeo.scale(1.15, 0.72, 1.15);
+    const nodeMesh = new THREE.InstancedMesh(nodeGeo, stemMat, nodePositions.length);
+    for (let i = 0; i < nodePositions.length; i++) {
+      dummy.position.copy(nodePositions[i]);
+      dummy.rotation.set(0, rand() * Math.PI, 0);
+      dummy.scale.setScalar(randRange(0.85, 1.2));
+      dummy.updateMatrix();
+      nodeMesh.setMatrixAt(i, dummy.matrix);
+    }
+    nodeMesh.instanceMatrix.needsUpdate = true;
+    nodeMesh.castShadow = true;
+    nodeMesh.receiveShadow = true;
+    g.add(nodeMesh);
+  }
+
+  // 帶厚度彎曲 PBR 葉片 InstancedMesh（1 個 Draw Call）
+  const stemLeafGeo = createCurvedThickLeafGeometry(0.24, 0.092, 0.0045, 0.036, 0.028, 0.22);
+  const instancedLeaves = new THREE.InstancedMesh(stemLeafGeo, leafMat, leafPlacements.length);
+  for (let i = 0; i < leafPlacements.length; i++) {
+    const lp = leafPlacements[i];
+    dummy.position.copy(lp.pos);
+    dummy.rotation.copy(lp.rot);
+    dummy.scale.copy(lp.scale);
+    dummy.updateMatrix();
+    instancedLeaves.setMatrixAt(i, dummy.matrix);
+    instancedLeaves.setColorAt(i, lp.col);
+  }
+  instancedLeaves.instanceMatrix.needsUpdate = true;
+  if (instancedLeaves.instanceColor) instancedLeaves.instanceColor.needsUpdate = true;
+  instancedLeaves.castShadow = true;
+  instancedLeaves.receiveShadow = true;
+  g.add(instancedLeaves);
 
   return { group: g, status: 'placeholder', filename: manifest?.filename ?? null };
 }
