@@ -942,7 +942,7 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       return false;
     };
 
-    const wallInset = 0.055;
+    const wallInset = 0.065;
     const placeSnailOnWall = (
       mesh: THREE.Group,
       wall: 'front' | 'back' | 'left' | 'right',
@@ -950,15 +950,21 @@ export const Aquarium3DViewer: React.FC<Aquarium3DViewerProps> = ({
       y: number
     ) => {
       if (wall === 'front') {
-        mesh.position.set(u, y, innerW / 2 - wallInset);
-        mesh.rotation.set(Math.PI / 2, 0, 0);
-      } else if (wall === 'back') {
-        mesh.position.set(u, y, -innerW / 2 + wallInset);
+        // 正面玻璃在 +Z，旋轉 -PI/2 讓螺殼(+Y)朝缸內(-Z)、腹足(-Y)貼緊玻璃(+Z)
+        const maxFrontU =
+          tank.shape === 'curved' ? Math.max(0.1, innerL / 2 - innerCornerR) : innerL / 2 - 0.1;
+        mesh.position.set(THREE.MathUtils.clamp(u, -maxFrontU, maxFrontU), y, innerW / 2 - wallInset);
         mesh.rotation.set(-Math.PI / 2, 0, 0);
+      } else if (wall === 'back') {
+        // 背面玻璃在 -Z，旋轉 +PI/2 讓螺殼(+Y)朝缸內(+Z)、腹足(-Y)貼緊玻璃(-Z)
+        mesh.position.set(u, y, -innerW / 2 + wallInset);
+        mesh.rotation.set(Math.PI / 2, 0, 0);
       } else if (wall === 'left') {
+        // 左側玻璃在 -X，旋轉 -PI/2 讓螺殼(+Y)朝缸內(+X)、腹足(-Y)貼緊玻璃(-X)
         mesh.position.set(-innerL / 2 + wallInset, y, u);
         mesh.rotation.set(0, 0, -Math.PI / 2);
       } else {
+        // 右側玻璃在 +X，旋轉 +PI/2 讓螺殼(+Y)朝缸內(-X)、腹足(-Y)貼緊玻璃(+X)
         mesh.position.set(innerL / 2 - wallInset, y, u);
         mesh.rotation.set(0, 0, Math.PI / 2);
       }
