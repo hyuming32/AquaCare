@@ -110,6 +110,20 @@ export function normalizeSubstrateGrid(
   return out;
 }
 
+/** 格線欄列數改變時，依比例重新取樣，讓原本畫好的分區形狀維持不變 */
+export function resampleSubstrateGrid(grid: SubstrateGrid, cols: number, rows: number): SubstrateGrid {
+  const srcRows = grid.length;
+  const srcCols = grid[0]?.length ?? 0;
+  if (!srcRows || !srcCols || (srcRows === rows && srcCols === cols)) return grid;
+  return Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (__, c) => {
+      const cell =
+        grid[Math.floor(((r + 0.5) * srcRows) / rows)]?.[Math.floor(((c + 0.5) * srcCols) / cols)];
+      return cell ? { ...cell } : null;
+    })
+  );
+}
+
 /**
  * 取得魚缸的有效格子地圖（優先使用新版 substrateGrid，否則自動由舊版 substrates 遷移）
  */

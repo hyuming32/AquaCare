@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import type { TankProject, TankShape } from '../types/aquarium';
 import { calculateTankVolumes } from '../utils/calculations';
+import { resampleSubstrateGrid } from '../utils/substrateGrid';
 
 interface TankEditorModalProps {
   initialTank?: TankProject;
@@ -58,6 +59,14 @@ export const TankEditorModal: React.FC<TankEditorModalProps> = ({
         rowSpan: Math.max(4, Math.min(24, Number(gridRows) || 10)),
       },
     ],
+    // 保留使用者畫好的底砂格子地圖，避免儲存尺寸後退回最初的矩形分區
+    substrateGrid: initialTank?.substrateGrid?.length
+      ? resampleSubstrateGrid(
+          initialTank.substrateGrid,
+          Math.max(4, Math.min(32, Number(gridCols) || 16)),
+          Math.max(4, Math.min(24, Number(gridRows) || 10))
+        )
+      : undefined,
     lightingSchedule: initialTank?.lightingSchedule || [
       { id: `light-${Date.now()}`, startTime: '15:30', endTime: '20:30' },
     ],
@@ -178,7 +187,7 @@ export const TankEditorModal: React.FC<TankEditorModalProps> = ({
               <span className="text-slate-400">玻璃厚度 (mm)</span>
               <input
                 type="number"
-                step="0.5"
+                step="0.1"
                 min={0}
                 value={glassThicknessMm}
                 onChange={(e) => setGlassThicknessMm(Number(e.target.value))}

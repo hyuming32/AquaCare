@@ -329,7 +329,7 @@ export const QuickLogModal: React.FC<QuickLogModalProps> = ({
                   <span className="text-xs text-slate-400">水位下降 (cm)</span>
                   <input
                     type="number"
-                    step="0.5"
+                    step="0.1"
                     min="0"
                     value={wcDropCm}
                     onChange={(e) => handleDropChange(Number(e.target.value))}
@@ -340,7 +340,7 @@ export const QuickLogModal: React.FC<QuickLogModalProps> = ({
                   <span className="text-xs text-slate-400">換水比例 (%)</span>
                   <input
                     type="number"
-                    step="1"
+                    step="0.1"
                     min="0"
                     max="100"
                     value={wcPercent}

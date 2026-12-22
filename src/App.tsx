@@ -768,6 +768,7 @@ export default function App() {
 
           {activeTab === 'hardware' && (
             <HardwareLightingPanel
+              key={currentTank.id}
               tank={currentTank}
               equipment={tankEquipment}
               onUpdateLighting={handleLightingUpdate}
